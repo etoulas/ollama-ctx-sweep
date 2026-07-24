@@ -1,0 +1,41 @@
+[project]
+name = "ctx-sweep"
+version = "0.1.0"
+description = "Find the largest Ollama context window that fits in VRAM per model, on a 16 GB RTX 4060 Ti."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.27",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.3",
+]
+
+[project.scripts]
+ctx-sweep = "ctx_sweep.__main__:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ctx_sweep"]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.5",
+    "ty>=0.0.1a1",
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ty.rules]
