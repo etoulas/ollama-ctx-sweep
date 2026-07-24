@@ -25,6 +25,19 @@ with a configurable VRAM reserve for a coexisting process (e.g. docling).
 uv sync
 ```
 
+### Configuration
+
+Every setting has a CLI flag and a matching `CTX_SWEEP_*` environment variable; flags win over env
+vars. Variables can also live in a **`.env`** file in the project root (auto-loaded, gitignored).
+Copy the template and edit:
+
+```bash
+cp .env.example .env
+```
+
+`.env.example` lists every variable with its default — connection, the search grid, timeouts, the
+Open WebUI credentials, and output paths.
+
 ## Usage
 
 ```bash
@@ -76,9 +89,23 @@ If you serve Ollama behind **Open WebUI**, `push-webui` writes each swept contex
 Open WebUI's per-model setting (`params.num_ctx`, the Admin → Settings → Models "Advanced Params →
 num_ctx"), so the frontend uses the VRAM-safe context without hand-editing every model.
 
+**Credentials.** `push-webui` needs your Open WebUI URL and an **admin** API key. Set them via
+environment variables (or put them in `.env`), or pass the equivalent flags:
+
+| Setting | Env var | Flag | Default |
+|---|---|---|---|
+| Instance URL | `CTX_SWEEP_OPENWEBUI_URL` | `--webui-url` | — (required) |
+| Admin API key | `CTX_SWEEP_OPENWEBUI_API_KEY` | `--webui-api-key` | — (required) |
+| HTTP timeout (s) | `CTX_SWEEP_OPENWEBUI_TIMEOUT_S` | — | 30 |
+
+Generate the API key in Open WebUI under **Settings → Account**; it must belong to an admin user.
+Prefer the env var / `.env` over the flag so the secret doesn't land in your shell history — it's
+held as a `SecretStr` and never logged.
+
 ```bash
+# Put these in .env, or export them:
 export CTX_SWEEP_OPENWEBUI_URL=http://localhost:3000
-export CTX_SWEEP_OPENWEBUI_API_KEY=<admin API key>   # Settings → Account; must be an admin key
+export CTX_SWEEP_OPENWEBUI_API_KEY=<admin API key>
 
 # Preview the diff — writes nothing
 uv run ctx-sweep push-webui --reserve-gb 1
@@ -96,7 +123,6 @@ uv run ctx-sweep push-webui --reserve-gb 1 --apply
   Admin isn't stored yet, so it's reported as skipped — create it once in Admin to have it managed.
 - **Only `num_ctx` is touched:** every other field of each model is read back and rewritten
   verbatim, so the push is safe across Open WebUI versions and never disturbs your other settings.
-- The API key is a **secret** — prefer the env var; it's held as a `SecretStr` and never logged.
 
 ### Useful flags
 
@@ -128,7 +154,8 @@ Server handling per command:
 - **`push-webui`** reads the local DB and talks to **Open WebUI** (not Ollama); no `ollama serve`
   needed.
 
-All flags also work as `CTX_SWEEP_*` environment variables (see `config.py`).
+All flags also work as `CTX_SWEEP_*` environment variables, in the shell or a `.env` file — see
+[Configuration](#configuration) and `.env.example` for the full list and defaults.
 
 ## Notes
 
