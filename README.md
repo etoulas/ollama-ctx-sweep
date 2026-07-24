@@ -45,7 +45,58 @@ uv run ctx-sweep report --threshold 8192
 
 # Print results and also dump every row to CSV
 uv run ctx-sweep report --csv results.csv
+
+# Emit a ready-to-use Modelfile for one stored result (num_ctx baked in)
+uv run ctx-sweep modelfile qwen2.5:14b-instruct-q4_K_M --reserve-gb 1
+
+# Export a Modelfile for every stored run at once (non-fitting runs are skipped)
+uv run ctx-sweep modelfile --all --out-dir modelfiles/
 ```
+
+### Generating Modelfiles
+
+`modelfile` turns stored results into Ollama `Modelfile`s with the winning `num_ctx` baked in
+(`FROM <model>` + `PARAMETER num_ctx <max_fitting_ctx>`). Each emitted file carries a header noting
+the `OLLAMA_KV_CACHE_TYPE` / `OLLAMA_FLASH_ATTENTION` it was measured under — that `num_ctx` only
+fits when the server runs with those same settings, so don't drop them when serving.
+
+Results are keyed by `(model, kv_cache_type, reserve_gb)`, so pick the exact row you mean:
+
+- **One model:** `ctx-sweep modelfile <model> [--reserve-gb X] [--kv-cache-type Y] [-o file]`.
+  Prints to stdout (or `-o`). If more than one stored row matches, it lists them so you can narrow.
+- **All at once:** `ctx-sweep modelfile --all --out-dir DIR [--reserve-gb X] [--kv-cache-type Y]`.
+  Writes one file per run (named for the model/kv/reserve). Runs that never fit
+  (`max_fitting_ctx == 0`) are **skipped with a note — not an error, and no file is written.**
+
+Then create the model: `ollama create my-qwen -f <the-file>`.
+
+### Pushing into Open WebUI
+
+If you serve Ollama behind **Open WebUI**, `push-webui` writes each swept context size straight into
+Open WebUI's per-model setting (`params.num_ctx`, the Admin → Settings → Models "Advanced Params →
+num_ctx"), so the frontend uses the VRAM-safe context without hand-editing every model.
+
+```bash
+export CTX_SWEEP_OPENWEBUI_URL=http://localhost:3000
+export CTX_SWEEP_OPENWEBUI_API_KEY=<admin API key>   # Settings → Account; must be an admin key
+
+# Preview the diff — writes nothing
+uv run ctx-sweep push-webui --reserve-gb 1
+
+# Actually write it
+uv run ctx-sweep push-webui --reserve-gb 1 --apply
+```
+
+- **Which results:** pick a slice with `--reserve-gb` (and `--kv-cache-type` if you swept several);
+  the push needs exactly one result row per model. `--only <tags…>` restricts which models.
+- **Preview by default:** a normal run prints `model: old => new`, plus which models are already
+  correct and which were skipped. `--apply` performs the change (a bulk, additive upsert).
+- **Update-existing-only:** it updates models that already exist in Open WebUI (matched by
+  `id == <ollama tag>`, i.e. the Admin per-model overrides). A base model you've never opened in
+  Admin isn't stored yet, so it's reported as skipped — create it once in Admin to have it managed.
+- **Only `num_ctx` is touched:** every other field of each model is read back and rewritten
+  verbatim, so the push is safe across Open WebUI versions and never disturbs your other settings.
+- The API key is a **secret** — prefer the env var; it's held as a `SecretStr` and never logged.
 
 ### Useful flags
 
@@ -73,7 +124,9 @@ Server handling per command:
   (unless `--no-manage-server`), so it never measures against unknown settings.
 - **`list-models`** uses an existing server if one is reachable, otherwise **auto-starts a
   temporary one**, lists, and stops it. Pass `--no-manage-server` to require an existing server.
-- **`report`** reads only the local SQLite DB — no server needed.
+- **`report`** and **`modelfile`** read only the local SQLite DB — no server needed.
+- **`push-webui`** reads the local DB and talks to **Open WebUI** (not Ollama); no `ollama serve`
+  needed.
 
 All flags also work as `CTX_SWEEP_*` environment variables (see `config.py`).
 

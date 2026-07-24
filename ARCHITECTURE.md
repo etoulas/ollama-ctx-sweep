@@ -66,6 +66,8 @@ ctx-sweep report [--csv f] [--threshold] # reads SQLite only, no server
 | `sweep.py` | `sweep_model` = per-model binary search + throughput. Core algorithm. |
 | `store.py` | `RunResult` dataclass, `Store` (SQLite upsert/read), `export_csv`. |
 | `report.py` | `render` (table) + `recommend` (rank by params). |
+| `modelfile.py` | `select_result` / `filter_results` / `partition_fitting` (pick rows) + `build_modelfile` / `modelfile_filename` (render/name). |
+| `openwebui.py` | `OpenWebUIClient` (export/import) + `plan_updates`/`UpdatePlan` (pure diff of results vs. live models). |
 | `__main__.py` | CLI (argparse), logging config, command dispatch, error handling. |
 | `tests/` | GPU-free pytest suite driving a `FakeClient` (see `tests/conftest.py`). |
 
@@ -227,10 +229,63 @@ uv run ty check            # type check
   smoke-tested by simulating; real validation happens on the GPU box.
 - **Durations from Ollama are nanoseconds.** Divide by 1e9 for seconds.
 
-## 12. Likely next features (mentioned, not built)
+## 12. `ctx-sweep modelfile` (`modelfile.py`)
 
-- `ctx-sweep modelfile <model>`: emit a ready-to-use `Modelfile` (`FROM <model>` +
-  `PARAMETER num_ctx <max_fitting_ctx>`) and the matching systemd env block, straight from stored
-  results.
+Emits a ready-to-use `Modelfile` (`FROM <model>` + `PARAMETER num_ctx <max_fitting_ctx>`) straight
+from stored results. Read-only (no server, no GPU), so it's fully unit-tested.
+
+Because a result row is keyed by `(model, kv_cache_type, reserve_gb)`, generation is **select then
+render**. `select_result(rows, model, reserve_gb=…, kv_cache_type=…)` narrows among rows sharing a
+tag and raises `ModelfileError` (caught at top level → exit 1) when the model is unknown, the match
+is **ambiguous** (lists the candidates so the user can disambiguate), or the only match has
+`max_fitting_ctx == 0` (didn't fit — nothing to emit). This is how "give me the 1 GiB-spare result"
+works: `--reserve-gb 1` picks that exact PK row.
+
+`build_modelfile(row)` renders it with a **provenance header**: `num_ctx` only fits when the server
+runs under the same KV settings it was measured with (`OLLAMA_KV_CACHE_TYPE` / `_FLASH_ATTENTION`
+are read at `ollama serve` startup), so the header spells out those env vars — a q8_0-measured
+`num_ctx` served under the f16 default would spill.
+
+**Batch mode** (`--all --out-dir DIR`, `_export_all` in `__main__.py`) writes one file per stored
+run via `filter_results` (same `--reserve-gb` / `--kv-cache-type` narrowing) + `partition_fitting`:
+non-fitting runs (`max_fitting_ctx == 0`) are **logged and skipped, never an error and no file**.
+Filenames come from `modelfile_filename(row)` — `Modelfile.<slug>.<kv>.r<reserve>`, encoding the
+full PK so co-existing rows never collide.
+
+CLI: `ctx-sweep modelfile <model> [--reserve-gb X] [--kv-cache-type Y] [-o file]` (single, content →
+stdout/`-o`) or `ctx-sweep modelfile --all --out-dir DIR [...]` (batch); notices → stderr.
+
+## 12a. `ctx-sweep push-webui` (`openwebui.py`)
+
+Writes each swept `max_fitting_ctx` into **Open WebUI's** per-model context size — `params.num_ctx`,
+the Admin → Settings → Models "Advanced Params → num_ctx" (instance-wide, all users). Reads the
+local DB and talks to Open WebUI's REST API; **no Ollama/GPU involved**, so it's unit-tested with a
+`FakeWebUIClient`.
+
+**Mechanism — export → merge only `params.num_ctx` → import.** `OpenWebUIClient.export_models()`
+(`GET /api/v1/models/export`) pulls the live model objects; `plan_updates(results, existing)` (pure,
+HTTP-free) diffs them, and `import_models()` (`POST /api/v1/models/import`, body `{"models": […]}`,
+an **additive upsert matched by `id`**) writes back only the changed objects. Auth is
+`Authorization: Bearer <admin key>`.
+
+Load-bearing decisions (see §11 too):
+- **Only `params.num_ctx` is written; every other field is echoed back verbatim.** Open WebUI's
+  access field changed across versions (`access_control` dict on tagged releases vs. an
+  `access_grants` list on `main`); by never constructing it, the push is version-agnostic.
+- **Update-existing-only.** Match is `existing.id == RunResult.model` (the Ollama tag; how Admin
+  per-model overrides are keyed). A base model never edited in Admin isn't a stored row → not in
+  `export` → reported as *unmatched/skipped*, never created. `plan_updates` partitions into
+  `changes` / `unchanged` / `unmatched`; `UpdatePlan.render()` is the preview, `.to_import()` feeds
+  the write.
+- **One slice per push.** `filter_results` (reused from `modelfile.py`) narrows by
+  `--reserve-gb`/`--kv-cache-type`; `_one_row_per_model` (in `__main__.py`) errors if a model still
+  has >1 row, telling the user to narrow. Non-fitting rows (`max_fitting_ctx == 0`) are dropped by
+  `partition_fitting` and logged.
+- **Preview then apply.** No `--apply` → print the diff, write nothing. Secret via
+  `CTX_SWEEP_OPENWEBUI_API_KEY` (pydantic `SecretStr`, needs an **admin** key, never logged).
+  `OpenWebUIError`/`OpenWebUIConnectionError` are caught at top level → one-line error, exit 1.
+
+## 12b. Likely next features (mentioned, not built)
+
 - Sweep multiple kv-types in one run (f16 vs q8_0 vs q4_0) for side-by-side comparison.
 - A real `capability_score` column to join external eval results (currently params is the proxy).
