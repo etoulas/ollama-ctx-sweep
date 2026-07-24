@@ -65,10 +65,15 @@ Flags go **after** the subcommand (e.g. `ctx-sweep list-models -v --host http://
 
 Diagnostics go to **stderr** via the stdlib `logging` module; program data (the results table,
 CSV notices) goes to **stdout**, so you can pipe results while still seeing progress. The default
-level is INFO; `-v` adds DEBUG (target URL, each API request). `list-models` and `report` talk to
-whatever server is at `--host` and do **not** start one — if it's down you get a clear
-"Could not connect to Ollama at … Is `ollama serve` running?" message and exit code 1, not a
-traceback. (`run` starts its own server unless `--no-manage-server`.)
+level is INFO; `-v` adds DEBUG (target URL, each API request). Connection and server-management
+failures print a clear one-line error and exit code 1, not a traceback.
+
+Server handling per command:
+- **`run`** starts its own server with the benchmark env, and refuses if one is already running
+  (unless `--no-manage-server`), so it never measures against unknown settings.
+- **`list-models`** uses an existing server if one is reachable, otherwise **auto-starts a
+  temporary one**, lists, and stops it. Pass `--no-manage-server` to require an existing server.
+- **`report`** reads only the local SQLite DB — no server needed.
 
 All flags also work as `CTX_SWEEP_*` environment variables (see `config.py`).
 

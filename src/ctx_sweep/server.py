@@ -43,31 +43,8 @@ def _server_env(settings: Settings) -> dict[str, str]:
 
 
 @contextlib.contextmanager
-def managed_server(settings: Settings) -> Iterator[None]:
-    """Ensure a correctly-configured Ollama server is available for the duration of the block."""
-    if not settings.manage_server:
-        logger.info("Using existing Ollama server at %s (--no-manage-server)", settings.ollama_host)
-        if not _reachable(settings.ollama_host):
-            raise RuntimeError(
-                f"No Ollama server reachable at {settings.ollama_host} and manage_server=False. "
-                "Start one with the benchmark env vars, or enable server management."
-            )
-        # Trusting the user that this server has flash-attention + kv q8_0 set.
-        yield
-        return
-
-    if _reachable(settings.ollama_host):
-        raise RuntimeError(
-            f"An Ollama server is already running at {settings.ollama_host}. "
-            "This tool needs to start its own server with the benchmark settings "
-            f"(OLLAMA_FLASH_ATTENTION={int(settings.flash_attention)}, "
-            f"OLLAMA_KV_CACHE_TYPE={settings.kv_cache_type}, "
-            f"OLLAMA_NUM_PARALLEL={settings.num_parallel}). "
-            "Stop the running server first (e.g. `systemctl stop ollama`, or kill the "
-            "`ollama serve` process), then re-run. To reuse the existing server instead, pass "
-            "--no-manage-server (you must have started it with the settings above yourself)."
-        )
-
+def _spawn_server(settings: Settings) -> Iterator[None]:
+    """Start `ollama serve` with the benchmark env, wait until ready, and stop it on exit."""
     logger.info(
         "Starting managed `ollama serve` at %s (flash_attention=%s, kv_cache_type=%s, "
         "num_parallel=%s, max_loaded_models=%s)",
@@ -105,3 +82,57 @@ def managed_server(settings: Settings) -> Iterator[None]:
             proc.wait(timeout=10)
         if proc.poll() is None:
             proc.kill()
+
+
+@contextlib.contextmanager
+def managed_server(settings: Settings) -> Iterator[None]:
+    """Ensure a correctly-configured Ollama server is available for the duration of the block.
+
+    Strict variant used by ``run``: if a server we didn't start is already running, refuse rather
+    than measure against unknown flash-attention/KV settings.
+    """
+    if not settings.manage_server:
+        logger.info("Using existing Ollama server at %s (--no-manage-server)", settings.ollama_host)
+        if not _reachable(settings.ollama_host):
+            raise RuntimeError(
+                f"No Ollama server reachable at {settings.ollama_host} and manage_server=False. "
+                "Start one with the benchmark env vars, or enable server management."
+            )
+        # Trusting the user that this server has flash-attention + kv q8_0 set.
+        yield
+        return
+
+    if _reachable(settings.ollama_host):
+        raise RuntimeError(
+            f"An Ollama server is already running at {settings.ollama_host}. "
+            "This tool needs to start its own server with the benchmark settings "
+            f"(OLLAMA_FLASH_ATTENTION={int(settings.flash_attention)}, "
+            f"OLLAMA_KV_CACHE_TYPE={settings.kv_cache_type}, "
+            f"OLLAMA_NUM_PARALLEL={settings.num_parallel}). "
+            "Stop the running server first (e.g. `systemctl stop ollama`, or kill the "
+            "`ollama serve` process), then re-run. To reuse the existing server instead, pass "
+            "--no-manage-server (you must have started it with the settings above yourself)."
+        )
+
+    with _spawn_server(settings):
+        yield
+
+
+@contextlib.contextmanager
+def auto_server(settings: Settings) -> Iterator[None]:
+    """Use an existing server if one is reachable, otherwise start a temporary one.
+
+    Lenient variant for read-only commands (e.g. ``list-models``), where flash-attention/KV
+    settings don't matter. A server we didn't start is left running; one we start is stopped.
+    """
+    if _reachable(settings.ollama_host):
+        logger.info("Using existing Ollama server at %s", settings.ollama_host)
+        yield
+        return
+    if not settings.manage_server:
+        raise RuntimeError(
+            f"No Ollama server reachable at {settings.ollama_host} and manage_server=False."
+        )
+    logger.info("No Ollama server at %s; starting a temporary one.", settings.ollama_host)
+    with _spawn_server(settings):
+        yield

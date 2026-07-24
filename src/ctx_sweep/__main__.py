@@ -12,7 +12,7 @@ from .config import Settings
 from .nvidia import query_gpu
 from .ollama import OllamaClient, OllamaConnectionError
 from .report import render
-from .server import managed_server
+from .server import auto_server, managed_server
 from .store import Store, export_csv
 from .sweep import sweep_model
 
@@ -45,6 +45,11 @@ def _build_parser() -> argparse.ArgumentParser:
     common.add_argument(
         "-v", "--verbose", action="store_true", help="Enable DEBUG logging (per-request detail)."
     )
+    common.add_argument(
+        "--no-manage-server",
+        action="store_true",
+        help="Don't start a server; use an already-running one (for run, you set the env vars).",
+    )
 
     run = sub.add_parser("run", parents=[common], help="Sweep models and store results.")
     run.add_argument("--only", nargs="*", help="Restrict to these model tags (default: all).")
@@ -53,11 +58,6 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--min-ctx", type=int, help="Smallest context to try.")
     run.add_argument("--max-ctx-cap", type=int, help="Never probe above this.")
     run.add_argument("--ctx-step", type=int, help="Grid granularity.")
-    run.add_argument(
-        "--no-manage-server",
-        action="store_true",
-        help="Use an already-running server instead of starting one (you set the env vars).",
-    )
 
     sub.add_parser("list-models", parents=[common], help="List models and their advertised ctx.")
     report = sub.add_parser("report", parents=[common], help="Print stored results + pick.")
@@ -88,17 +88,17 @@ def _settings_from_args(args: argparse.Namespace) -> Settings:
 
 def _cmd_list_models(settings: Settings) -> int:
     logger.info("Listing models from %s", settings.ollama_host)
-    with OllamaClient(settings.ollama_host) as client:
+    with auto_server(settings), OllamaClient(settings.ollama_host) as client:
         names = client.list_models()
         if not names:
             print("No models found.")
             return 0
-        print(f"{'MODEL':40}{'PARAMS_B':10}{'ARCH_MAX_CTX':12}{'QUANT'}")
+        print(f"{'MODEL':40}{'PARAMS_B':10}{'ARCH_MAX_CTX':14}{'QUANT'}")
         for name in names:
             info = client.show(name)
             print(
                 f"{info.name:40}{str(info.params_b or '-'):10}"
-                f"{str(info.arch_max_ctx or '-'):12}{info.quant or '-'}"
+                f"{str(info.arch_max_ctx or '-'):14}{info.quant or '-'}"
             )
     return 0
 
@@ -123,6 +123,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "run":
             return _run(settings, only=getattr(args, "only", None))
     except OllamaConnectionError as exc:
+        logger.error("%s", exc)
+        return 1
+    except RuntimeError as exc:
+        # Server-management problems (e.g. can't start, or one already running for `run`).
         logger.error("%s", exc)
         return 1
     return 2
