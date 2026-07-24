@@ -8,6 +8,7 @@ if one is already running we ask the user to stop it rather than reaching for th
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import subprocess
 import time
@@ -17,6 +18,8 @@ from urllib.parse import urlparse
 import httpx
 
 from .config import Settings
+
+logger = logging.getLogger(__name__)
 
 
 def _reachable(base_url: str) -> bool:
@@ -43,6 +46,7 @@ def _server_env(settings: Settings) -> dict[str, str]:
 def managed_server(settings: Settings) -> Iterator[None]:
     """Ensure a correctly-configured Ollama server is available for the duration of the block."""
     if not settings.manage_server:
+        logger.info("Using existing Ollama server at %s (--no-manage-server)", settings.ollama_host)
         if not _reachable(settings.ollama_host):
             raise RuntimeError(
                 f"No Ollama server reachable at {settings.ollama_host} and manage_server=False. "
@@ -64,6 +68,15 @@ def managed_server(settings: Settings) -> Iterator[None]:
             "--no-manage-server (you must have started it with the settings above yourself)."
         )
 
+    logger.info(
+        "Starting managed `ollama serve` at %s (flash_attention=%s, kv_cache_type=%s, "
+        "num_parallel=%s, max_loaded_models=%s)",
+        settings.ollama_host,
+        int(settings.flash_attention),
+        settings.kv_cache_type,
+        settings.num_parallel,
+        settings.max_loaded_models,
+    )
     proc = subprocess.Popen(
         ["ollama", "serve"],
         env=_server_env(settings),
@@ -83,8 +96,10 @@ def managed_server(settings: Settings) -> Iterator[None]:
                 f"Managed Ollama server did not become ready within "
                 f"{settings.server_start_timeout_s}s."
             )
+        logger.info("Managed Ollama server is ready.")
         yield
     finally:
+        logger.info("Stopping managed Ollama server.")
         proc.terminate()
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=10)

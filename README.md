@@ -57,6 +57,18 @@ uv run ctx-sweep report --csv results.csv
 | `--only` | all | restrict to specific model tags |
 | `--no-manage-server` | off | use an already-running Ollama instead of starting one |
 | `--host` / `--db` | localhost / results.db | connection and output |
+| `-v` / `--verbose` | off | DEBUG logging (logs the target URL and every request) |
+
+Flags go **after** the subcommand (e.g. `ctx-sweep list-models -v --host http://box:11434`).
+
+### Logging
+
+Diagnostics go to **stderr** via the stdlib `logging` module; program data (the results table,
+CSV notices) goes to **stdout**, so you can pipe results while still seeing progress. The default
+level is INFO; `-v` adds DEBUG (target URL, each API request). `list-models` and `report` talk to
+whatever server is at `--host` and do **not** start one — if it's down you get a clear
+"Could not connect to Ollama at … Is `ollama serve` running?" message and exit code 1, not a
+traceback. (`run` starts its own server unless `--no-manage-server`.)
 
 All flags also work as `CTX_SWEEP_*` environment variables (see `config.py`).
 

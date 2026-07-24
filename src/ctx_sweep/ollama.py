@@ -2,10 +2,24 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 
 import httpx
+
+logger = logging.getLogger(__name__)
+
+
+class OllamaConnectionError(RuntimeError):
+    """Raised when the Ollama server can't be reached, with an actionable message."""
+
+    def __init__(self, base_url: str) -> None:
+        super().__init__(
+            f"Could not connect to Ollama at {base_url}. Is `ollama serve` running there? "
+            f"Start it (e.g. `ollama serve`), or point --host at the right address."
+        )
+        self.base_url = base_url
 
 
 @dataclass(frozen=True)
@@ -83,7 +97,9 @@ class OllamaClient:
     """Small blocking client. One instance per sweep run."""
 
     def __init__(self, base_url: str, timeout_s: float = 300.0) -> None:
+        self._base_url = base_url
         self._client = httpx.Client(base_url=base_url, timeout=timeout_s)
+        logger.debug("Ollama client targeting %s (timeout %ss)", base_url, timeout_s)
 
     def close(self) -> None:
         self._client.close()
@@ -94,20 +110,33 @@ class OllamaClient:
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
-    def version(self) -> str:
-        r = self._client.get("/api/version")
+    def _get(self, path: str) -> httpx.Response:
+        logger.debug("GET %s%s", self._base_url, path)
+        try:
+            r = self._client.get(path)
+        except httpx.ConnectError as exc:
+            raise OllamaConnectionError(self._base_url) from exc
         r.raise_for_status()
-        return r.json().get("version", "unknown")
+        return r
+
+    def _post(self, path: str, json: dict) -> httpx.Response:
+        logger.debug("POST %s%s %s", self._base_url, path, json.get("model", ""))
+        try:
+            r = self._client.post(path, json=json)
+        except httpx.ConnectError as exc:
+            raise OllamaConnectionError(self._base_url) from exc
+        r.raise_for_status()
+        return r
+
+    def version(self) -> str:
+        return self._get("/api/version").json().get("version", "unknown")
 
     def list_models(self) -> list[str]:
-        r = self._client.get("/api/tags")
-        r.raise_for_status()
+        r = self._get("/api/tags")
         return [m["name"] for m in r.json().get("models", [])]
 
     def show(self, name: str) -> ModelInfo:
-        r = self._client.post("/api/show", json={"model": name})
-        r.raise_for_status()
-        data = r.json()
+        data = self._post("/api/show", {"model": name}).json()
         details = data.get("details", {})
         model_info = data.get("model_info", {})
         return ModelInfo(
@@ -126,9 +155,10 @@ class OllamaClient:
         keep_alive: str | int = "5m",
     ) -> GenerateStats:
         """Run a single generation, forcing the model to load at ``num_ctx``."""
-        r = self._client.post(
+        logger.debug("generate %s num_ctx=%d num_predict=%d", name, num_ctx, num_predict)
+        r = self._post(
             "/api/generate",
-            json={
+            {
                 "model": name,
                 "prompt": prompt,
                 "stream": False,
@@ -136,7 +166,6 @@ class OllamaClient:
                 "options": {"num_ctx": num_ctx, "num_predict": num_predict},
             },
         )
-        r.raise_for_status()
         d = r.json()
         return GenerateStats(
             prompt_eval_count=d.get("prompt_eval_count", 0),
@@ -146,8 +175,7 @@ class OllamaClient:
         )
 
     def ps(self) -> list[PsEntry]:
-        r = self._client.get("/api/ps")
-        r.raise_for_status()
+        r = self._get("/api/ps")
         return [
             PsEntry(name=m["name"], size=m.get("size", 0), size_vram=m.get("size_vram", 0))
             for m in r.json().get("models", [])
@@ -158,7 +186,8 @@ class OllamaClient:
 
     def stop(self, name: str) -> None:
         """Unload a model by asking for it with keep_alive=0."""
-        self._client.post(
+        logger.debug("stop (unload) %s", name)
+        self._post(
             "/api/generate",
-            json={"model": name, "keep_alive": 0, "prompt": "", "stream": False},
+            {"model": name, "keep_alive": 0, "prompt": "", "stream": False},
         )
