@@ -6,10 +6,32 @@ import pytest
 
 from ctx_sweep.ollama import (
     GenerateStats,
+    ModelInfo,
     PsEntry,
     _extract_arch_max_ctx,
     _parse_params_b,
 )
+
+
+def _info(**caps) -> ModelInfo:
+    return ModelInfo(name="m", quant=None, params_b=None, arch_max_ctx=None, **caps)
+
+
+def test_supports_completion_true_for_completion_model():
+    assert _info(capabilities=("completion",)).supports_completion is True
+
+
+def test_supports_completion_true_for_multimodal():
+    assert _info(capabilities=("completion", "vision")).supports_completion is True
+
+
+def test_supports_completion_false_for_embedding():
+    assert _info(capabilities=("embedding",)).supports_completion is False
+
+
+def test_supports_completion_assumed_when_unknown():
+    # Older Ollama reports no capabilities -> assume generative.
+    assert _info(capabilities=()).supports_completion is True
 
 
 def test_parse_params_b_prefers_exact_count():

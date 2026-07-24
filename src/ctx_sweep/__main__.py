@@ -93,12 +93,13 @@ def _cmd_list_models(settings: Settings) -> int:
         if not names:
             print("No models found.")
             return 0
-        print(f"{'MODEL':40}{'PARAMS_B':10}{'ARCH_MAX_CTX':14}{'QUANT'}")
+        print(f"{'MODEL':40}{'PARAMS_B':10}{'ARCH_MAX_CTX':14}{'QUANT':10}{'CAPABILITIES'}")
         for name in names:
             info = client.show(name)
             print(
                 f"{info.name:40}{str(info.params_b or '-'):10}"
-                f"{str(info.arch_max_ctx or '-'):14}{info.quant or '-'}"
+                f"{str(info.arch_max_ctx or '-'):14}{info.quant or '-':10}"
+                f"{', '.join(info.capabilities) or '-'}"
             )
     return 0
 
@@ -161,6 +162,10 @@ def _run(settings: Settings, only: list[str] | None) -> int:
         for name in models:
             logger.info("== %s ==", name)
             info = client.show(name)
+            if not info.supports_completion:
+                caps = ", ".join(info.capabilities) or "none"
+                logger.info("Skipping %s: not a completion model (capabilities: %s)", name, caps)
+                continue
             result = sweep_model(
                 client,
                 settings,

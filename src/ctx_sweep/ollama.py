@@ -30,6 +30,16 @@ class ModelInfo:
     quant: str | None  # quantization level, e.g. "Q4_K_M"
     params_b: float | None  # parameter count in billions
     arch_max_ctx: int | None  # architecture context_length
+    capabilities: tuple[str, ...] = ()  # e.g. ("completion",), ("embedding",), ("completion", ...)
+
+    @property
+    def supports_completion(self) -> bool:
+        """Whether the model can serve /api/generate.
+
+        Embedding-only models 400 on generate, so they must be skipped. If Ollama reports no
+        capabilities (older versions), assume it's a generative model.
+        """
+        return not self.capabilities or "completion" in self.capabilities
 
 
 @dataclass(frozen=True)
@@ -144,6 +154,7 @@ class OllamaClient:
             quant=details.get("quantization_level"),
             params_b=_parse_params_b(details.get("parameter_size"), model_info),
             arch_max_ctx=_extract_arch_max_ctx(model_info),
+            capabilities=tuple(data.get("capabilities", [])),
         )
 
     def generate(
