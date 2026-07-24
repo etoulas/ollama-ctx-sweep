@@ -1,0 +1,236 @@
+# ctx-sweep — Architecture & Handoff
+
+> A guide for a future coding agent picking up this project. Read this first, then the
+> module it points you at. `README.md` covers end-user usage; this covers *how and why*.
+
+## 1. Goal
+
+Given many Ollama models on a machine with a **16 GB RTX 4060 Ti**, find — per model — the
+**largest context window (`num_ctx`) that still fits entirely in VRAM**. Spilling KV cache into
+system RAM tanks tokens/s, so "fits" means *100 % on GPU*. A configurable amount of VRAM is kept
+free as headroom for a coexisting process (e.g. docling, or an embedding model). The end product
+is a SQLite table of `(model → max fitting context, throughput)` plus a recommendation of the
+most capable model (parameter-count proxy) whose max context clears a threshold.
+
+**Runtime split that shaped every decision:** development happens on a MacBook (no NVIDIA GPU),
+but the sweep *runs on the GPU box* (Linux, systemd Ollama). The GPU-free logic is unit-tested on
+the Mac; the real sweep runs on the box.
+
+## 2. Key domain facts (why the approach is what it is)
+
+These are load-bearing. Don't "simplify" them away without re-checking:
+
+- **Spillover signal comes from Ollama, not nvidia-smi.** `/api/ps` returns `size` (bytes the
+  model needs) and `size_vram` (bytes actually resident). `size_vram >= size` ⟺ 100 % GPU. This
+  is exact and immune to other GPU processes. `nvidia-smi` is used *only* to confirm free VRAM ≥
+  reserve, and is optional (falls back gracefully if absent).
+- **KV cache is linear in `num_ctx`**, so the largest fitting context is found by **binary
+  search** over a grid, not linear decrement from the advertised max (which can be 128k+).
+- **Three settings are read at `ollama serve` startup, not per request:**
+  `OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE`, `OLLAMA_NUM_PARALLEL`. To guarantee them, the
+  tool **owns the server process** during a run.
+- **`OLLAMA_NUM_PARALLEL` multiplies KV cache** (each parallel slot gets its own). Pinned to 1 so
+  measurements are reproducible and represent max achievable context.
+- **`OLLAMA_KV_CACHE_TYPE=q8_0` roughly halves KV memory** vs the f16 default (needs flash
+  attention). The default sweep measures with q8_0; changing it invalidates stored numbers, so
+  results are keyed by kv-type.
+- **Ollama allocates KV cache at load time from `num_ctx`**, so a load + 1-token generation is
+  enough to measure footprint — no need to actually fill the context.
+- **Embedding-only models 400 on `/api/generate`** and must be skipped (see capabilities below).
+
+## 3. High-level flow
+
+```
+ctx-sweep run
+  └─ managed_server(settings)            # start `ollama serve` with benchmark env, wait ready
+       └─ for each model:
+            client.show(name)            # /api/show → ModelInfo (incl. capabilities)
+            skip if not supports_completion
+            sweep_model(...)             # binary search + throughput  → RunResult
+            store.upsert(result)         # SQLite
+  └─ (server torn down)
+  print report table + recommendation
+
+ctx-sweep list-models                    # auto_server: reuse existing server or start a temp one
+ctx-sweep report [--csv f] [--threshold] # reads SQLite only, no server
+```
+
+## 4. Module map
+
+| File | Responsibility |
+|---|---|
+| `config.py` | `Settings` (pydantic-settings). All tunables; env prefix `CTX_SWEEP_`. |
+| `ollama.py` | Blocking HTTP client + the data structures returned by the API. Connection errors → `OllamaConnectionError`. |
+| `nvidia.py` | `query_gpu()` → `GpuMemory` via `nvidia-smi`; returns `None` if unavailable. |
+| `server.py` | `managed_server` (strict, for `run`), `auto_server` (lenient, for `list-models`), sharing `_spawn_server`. |
+| `sweep.py` | `sweep_model` = per-model binary search + throughput. Core algorithm. |
+| `store.py` | `RunResult` dataclass, `Store` (SQLite upsert/read), `export_csv`. |
+| `report.py` | `render` (table) + `recommend` (rank by params). |
+| `__main__.py` | CLI (argparse), logging config, command dispatch, error handling. |
+| `tests/` | GPU-free pytest suite driving a `FakeClient` (see `tests/conftest.py`). |
+
+## 5. Data structures
+
+All dataclasses. Fields listed with types.
+
+### `ollama.py`
+
+**`ModelInfo`** (frozen) — static facts from `/api/tags` + `/api/show`:
+- `name: str` — full tag, e.g. `"qwen2.5:14b-instruct-q4_K_M"`
+- `quant: str | None` — e.g. `"Q4_K_M"` (from `details.quantization_level`)
+- `params_b: float | None` — parameter count in billions (exact `general.parameter_count` if
+  present, else parsed from `details.parameter_size` string like `"14.8B"`/`"350M"`)
+- `arch_max_ctx: int | None` — from `model_info["<arch>.context_length"]`
+- `capabilities: tuple[str, ...]` — from `data["capabilities"]`, e.g. `("completion","vision")`
+- `.supports_completion -> bool` — `True` if `"completion"` in capabilities, or if capabilities
+  is empty (older Ollama → assume generative). **Used to skip embedding models.**
+
+**`PsEntry`** (frozen) — a loaded model from `/api/ps`:
+- `name: str`, `size: int` (bytes needed), `size_vram: int` (bytes in VRAM)
+- `.fully_on_gpu -> bool` — `size > 0 and size_vram >= size`
+
+**`GenerateStats`** (frozen) — timing counters from `/api/generate` (durations in **nanoseconds**):
+- `prompt_eval_count: int`, `prompt_eval_duration_ns: int`, `eval_count: int`,
+  `eval_duration_ns: int`
+- `.input_tokens_per_s -> float | None` = `prompt_eval_count / (prompt_eval_duration_ns / 1e9)`
+- `.output_tokens_per_s -> float | None` = `eval_count / (eval_duration_ns / 1e9)`
+
+**`OllamaClient`** — blocking `httpx.Client` wrapper. Private `_get`/`_post` log every request
+(DEBUG) and translate `httpx.ConnectError` → `OllamaConnectionError`. Methods: `version()`,
+`list_models()`, `show(name)`, `generate(name, prompt, num_ctx, num_predict, keep_alive)`,
+`ps()`, `ps_for(name)`, `stop(name)` (unload via `keep_alive=0`).
+
+### `nvidia.py`
+
+**`GpuMemory`** (frozen): `name: str`, `free_mb: int`, `total_mb: int`, `used_mb: int`.
+
+### `sweep.py`
+
+**`FitProbe`** — outcome of loading at one `num_ctx`:
+- `num_ctx: int`, `fully_on_gpu: bool`, `vram_free_mb: int | None`, `vram_used_mb: int | None`,
+  `reserve_ok: bool`
+- `.fits -> bool` = `fully_on_gpu and reserve_ok`
+
+### `store.py` — `RunResult` and the `runs` SQLite table
+
+`RunResult` is a mutable dataclass mirroring the table. Primary key: **`(model, kv_cache_type,
+reserve_gb)`** — so the same model under different kv-types or reserves are distinct rows (lets you
+compare f16 vs q8_0 without overwriting). Columns:
+
+| Column | Type | Source / meaning |
+|---|---|---|
+| `model` | TEXT | full tag |
+| `quant` | TEXT | model quantization level |
+| `params_b` | REAL | parameter count (billions) |
+| `arch_max_ctx` | INTEGER | advertised context length |
+| `kv_cache_type` | TEXT | server KV type used for this measurement |
+| `flash_attention` | INTEGER | 0/1 |
+| `reserve_gb` | REAL | headroom required free |
+| `max_fitting_ctx` | INTEGER | **the result.** 0 = doesn't fit even at `min_ctx` |
+| `vram_used_mb` | INTEGER | model VRAM at the winning ctx (from `/api/ps size_vram`) |
+| `vram_free_mb` | INTEGER | free VRAM at the winning ctx (from nvidia-smi) |
+| `input_tokens_per_s` | REAL | prompt-eval rate at winning ctx |
+| `output_tokens_per_s` | REAL | generation rate at winning ctx |
+| `prompt_eval_count` / `prompt_eval_duration_ns` | INTEGER | raw counters (audit) |
+| `eval_count` / `eval_duration_ns` | INTEGER | raw counters (audit) |
+| `ollama_version` | TEXT | from `/api/version` |
+| `gpu_name` | TEXT | from nvidia-smi |
+| `measured_at` | TEXT | ISO-8601 UTC, filled on upsert |
+
+`export_csv(rows, path)` writes all columns (order derived from `RunResult` fields, so it stays in
+sync automatically).
+
+### `config.py` — `Settings` (pydantic-settings, env prefix `CTX_SWEEP_`)
+
+- Connection/server: `ollama_host` (default `http://127.0.0.1:11434`), `manage_server` (bool)
+- Server env knobs: `flash_attention` (True), `kv_cache_type` ("q8_0"), `num_parallel` (1),
+  `max_loaded_models` (1)
+- Budget: `reserve_gb` (2.0)
+- Search grid: `min_ctx` (2048), `max_ctx_cap` (131072), `ctx_step` (1024)
+- Throughput: `bench_num_predict` (128), `bench_prompt` (fixed string)
+- Timeouts: `load_timeout_s` (300), `server_start_timeout_s` (60)
+- Output: `db_path` (`results.db`), `recommend_threshold_ctx` (8192)
+
+## 6. The core algorithm (`sweep_model`)
+
+For one model (`ollama.py:ModelInfo` in, `store.py:RunResult` out):
+
+1. `high = snap_down(min(arch_max_ctx, max_ctx_cap), step)`, `low = snap_down(min_ctx, step)`.
+   `_snap_down(v, step) = max(step, (v // step) * step)` keeps every probed value on the grid.
+2. **Probe `low`.** If it doesn't fit → return `RunResult` with `max_fitting_ctx = 0` (model
+   unusable within the reserve; no throughput measured).
+3. **Probe `high`.** If it fits → `best = high` (done). Else **binary-search** `(low, high]`:
+   invariant *low fits, high doesn't*; converge until `hi - lo <= step`; `best` = largest probed
+   value that fit. Result is within one `ctx_step` of the true limit.
+4. **Throughput:** one `generate` at `best` with the fixed `bench_prompt` and
+   `bench_num_predict=128` (fit probes use `num_predict=1`, too short to measure gen speed).
+   Record tok/s + raw counters + VRAM at that real context.
+
+**One probe** (`_probe`): `generate(num_ctx=N, num_predict=1)` → read `/api/ps` for the GPU/CPU
+split → read nvidia-smi for free VRAM → `stop` (unload) so the next probe starts clean. `fits =
+fully_on_gpu AND (nvidia free >= reserve, or if no nvidia-smi, just fully_on_gpu)`.
+
+## 7. Server lifecycle (`server.py`)
+
+- `_spawn_server`: `subprocess.Popen(["ollama","serve"], env=…)` with the four benchmark env vars
+  + `OLLAMA_HOST` bound to the configured host:port; polls `/api/version` until ready; terminates
+  (then kills) on exit. **Never kills a server it didn't start.**
+- `managed_server` (used by `run`, strict): if `manage_server=False`, require an existing server
+  and trust it. Else, if a server is already running → **refuse** with instructions (don't measure
+  against unknown flash/kv settings). Else spawn one.
+- `auto_server` (used by `list-models`, lenient): reuse an existing server if reachable; else
+  spawn a temporary one (stopped on exit). Read-only, so flash/kv don't matter here.
+
+## 8. CLI, logging, errors (`__main__.py`)
+
+- Commands: `run`, `list-models`, `report`. Common flags (on every subcommand, **placed after the
+  subcommand**): `--host`, `--db`, `-v/--verbose`, `--no-manage-server`.
+- Logging: stdlib `logging` to **stderr**; program *data* (tables, CSV notice) to **stdout** — so
+  results can be piped while progress is visible. `-v` = DEBUG (target URL + every request);
+  httpx/httpcore DEBUG suppressed.
+- Errors: `OllamaConnectionError` and server-management `RuntimeError` are caught at top level →
+  one-line error + **exit code 1**, never a traceback.
+- `run` skips models where `not info.supports_completion`, logging the reason.
+
+## 9. Tests (`tests/`, GPU-free)
+
+`conftest.py` provides **`FakeClient`** (fits iff requested `num_ctx <= fit_limit`) and a `no_gpu`
+fixture (monkeypatches `sweep.query_gpu` to `None`). Coverage:
+- `test_sweep.py` — convergence within one step; nothing-fits → 0; all-fits → arch max;
+  throughput probe uses winning ctx + 128 predict; respects `max_ctx_cap` and `ctx_step`.
+- `test_ollama.py` — param parsing, arch-ctx extraction, `PsEntry.fully_on_gpu`, tok/s math,
+  `supports_completion` (completion / multimodal / embedding / unknown).
+- `test_store.py` — upsert insert/read, idempotency on PK, separate row per kv-type, CSV roundtrip.
+- `test_report.py` — recommendation (largest eligible, tie-break on ctx, none below threshold),
+  rendering.
+- `test_server.py` — `auto_server` reuse / spawn / raise branches.
+
+## 10. Dev commands (uv)
+
+```bash
+uv sync
+uv run pytest              # 34 tests, ~0.1s, no GPU needed
+uv run ruff check .        # lint (line length 100)
+uv run ruff format .
+uv run ty check            # type check
+```
+
+## 11. Deliberate constraints / gotchas for the next agent
+
+- **Don't change the default `kv_cache_type`/`flash_attention` casually** — stored `max_fitting_ctx`
+  values are only meaningful for the kv-type they were measured under (hence it's in the PK).
+- **`num_parallel` and `max_loaded_models` are benchmark isolation values (1/1).** For *serving*,
+  users want `max_loaded_models >= 2` (embedder + completion co-resident) — that's a docs concern,
+  not a sweep concern. Don't bake serving assumptions into the sweep.
+- **`-v` etc. go after the subcommand** (argparse parent-parser quirk).
+- **The Mac has no GPU/systemd** — anything touching `nvidia-smi` or `systemctl` can only be
+  smoke-tested by simulating; real validation happens on the GPU box.
+- **Durations from Ollama are nanoseconds.** Divide by 1e9 for seconds.
+
+## 12. Likely next features (mentioned, not built)
+
+- `ctx-sweep modelfile <model>`: emit a ready-to-use `Modelfile` (`FROM <model>` +
+  `PARAMETER num_ctx <max_fitting_ctx>`) and the matching systemd env block, straight from stored
+  results.
+- Sweep multiple kv-types in one run (f16 vs q8_0 vs q4_0) for side-by-side comparison.
+- A real `capability_score` column to join external eval results (currently params is the proxy).
