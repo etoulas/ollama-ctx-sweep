@@ -68,3 +68,12 @@ def test_render_includes_models_and_recommendation(tmp_path):
     out = render(rows, threshold_ctx=8192)
     assert "mid:14b" in out
     assert "Recommended: mid:14b" in out
+
+
+def test_render_shows_spillover_column(tmp_path):
+    rows = _seed(
+        tmp_path / "r.db", [_r("mid:14b", 14.0, 24576, spillover_ctx=25600, spillover_mb=900)]
+    )
+    out = render(rows, threshold_ctx=8192)
+    assert "SPILL@+1" in out
+    assert "900" in out

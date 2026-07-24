@@ -69,6 +69,10 @@ separate **Linux GPU box**. So:
   name/meta/access/base_model_id intact, and sidesteps the `access_control`-vs-`access_grants`
   version split). **Preview-by-default** (`--apply` writes). Admin API key via
   `CTX_SWEEP_OPENWEBUI_API_KEY` (`SecretStr`, never logged). Talks to Open WebUI, not Ollama.
+- **Spillover is recorded at the overflow boundary, not the winner.** The winning ctx fits 100% in
+  VRAM (spill = 0 by construction), so `spillover_ctx`/`spillover_mb` capture the *first ctx above*
+  the limit (`max_fitting_ctx + ctx_step`, from `size − size_vram` there); NULL if the model fit at
+  its arch max. New DB columns land on old DBs via `Store._migrate` (`_ADDED_COLUMNS`).
 - **Output discipline:** logging → stderr, program data (tables, CSV notice) → stdout, so results
   pipe cleanly. Ollama durations are **nanoseconds** (divide by 1e9).
 

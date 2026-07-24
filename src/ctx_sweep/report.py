@@ -23,6 +23,7 @@ def render(rows: list[sqlite3.Row], threshold_ctx: int) -> str:
     header = (
         f"{_fmt('MODEL', 34)}{_fmt('PARAMS_B', 9)}{_fmt('MAX_CTX', 9)}"
         f"{_fmt('IN_TOK/S', 10)}{_fmt('OUT_TOK/S', 10)}{_fmt('VRAM_MB', 9)}{_fmt('FREE_MB', 9)}"
+        f"{_fmt('SPILL@+1', 9)}"
     )
     lines.append(header)
     lines.append("-" * len(header))
@@ -30,7 +31,7 @@ def render(rows: list[sqlite3.Row], threshold_ctx: int) -> str:
         lines.append(
             f"{_fmt(r['model'], 34)}{_fmt(r['params_b'], 9, 2)}{_fmt(r['max_fitting_ctx'], 9)}"
             f"{_fmt(r['input_tokens_per_s'], 10, 1)}{_fmt(r['output_tokens_per_s'], 10, 1)}"
-            f"{_fmt(r['vram_used_mb'], 9)}{_fmt(r['vram_free_mb'], 9)}"
+            f"{_fmt(r['vram_used_mb'], 9)}{_fmt(r['vram_free_mb'], 9)}{_fmt(r['spillover_mb'], 9)}"
         )
 
     rec = recommend(rows, threshold_ctx)

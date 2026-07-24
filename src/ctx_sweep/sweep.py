@@ -22,6 +22,7 @@ class FitProbe:
     vram_free_mb: int | None
     vram_used_mb: int | None
     reserve_ok: bool
+    spill_mb: int | None = None  # MB resident in system RAM (size - size_vram); 0 when fully on GPU
 
     @property
     def fits(self) -> bool:
@@ -38,6 +39,7 @@ def _probe(client: OllamaClient, settings: Settings, model: str, num_ctx: int) -
     entry = client.ps_for(model)
     fully_on_gpu = bool(entry and entry.fully_on_gpu)
     used_mb = round(entry.size_vram / 1_048_576) if entry else None
+    spill_mb = round(max(0, entry.size - entry.size_vram) / 1_048_576) if entry else None
 
     gpu = query_gpu()
     reserve_mb = settings.reserve_gb * 1024
@@ -50,7 +52,7 @@ def _probe(client: OllamaClient, settings: Settings, model: str, num_ctx: int) -
         reserve_ok = gpu.free_mb >= reserve_mb
 
     client.stop(model)  # unload before the next probe so measurements don't stack
-    return FitProbe(num_ctx, fully_on_gpu, free_mb, used_mb, reserve_ok)
+    return FitProbe(num_ctx, fully_on_gpu, free_mb, used_mb, reserve_ok, spill_mb)
 
 
 def _measure_throughput(
@@ -71,6 +73,7 @@ def _measure_throughput(
         vram_free_mb=gpu.free_mb if gpu else None,
         vram_used_mb=round(entry.size_vram / 1_048_576) if entry else None,
         reserve_ok=True,
+        spill_mb=round(max(0, entry.size - entry.size_vram) / 1_048_576) if entry else None,
     )
     client.stop(model)
     return stats, probe
@@ -110,17 +113,25 @@ def sweep_model(
 
     # Does the smallest context even fit? If not, the model is unusable within the reserve.
     log(f"  probe min ctx {low}")
-    if not _probe(client, settings, info.name, low).fits:
+    low_probe = _probe(client, settings, info.name, low)
+    if not low_probe.fits:
         log(f"  {info.name}: does not fit even at {low} (within {settings.reserve_gb} GiB reserve)")
+        base.spillover_ctx = low
+        base.spillover_mb = low_probe.spill_mb
         return base
 
-    # Does the full context fit? Then we're done immediately.
+    # Does the full context fit? Then we're done immediately (nothing overflowed to measure).
     if high != low:
         log(f"  probe max ctx {high}")
-        if _probe(client, settings, info.name, high).fits:
+        high_probe = _probe(client, settings, info.name, high)
+        if high_probe.fits:
             best = high
         else:
-            best = _binary_search(client, settings, info.name, low, high, step, log)
+            best, boundary = _binary_search(
+                client, settings, info.name, low, high, step, log, high_probe
+            )
+            base.spillover_ctx = boundary.num_ctx
+            base.spillover_mb = boundary.spill_mb
     else:
         best = low
 
@@ -149,18 +160,26 @@ def _binary_search(
     high: int,
     step: int,
     log: Logger,
-) -> int:
-    """Largest fitting ctx on the grid, given low fits and high does not."""
+    high_probe: FitProbe,
+) -> tuple[int, FitProbe]:
+    """Largest fitting ctx on the grid, given low fits and high does not.
+
+    Returns ``(best, boundary)`` where ``boundary`` is the probe at the smallest context that failed
+    (= ``best + step`` at convergence) — the overflow point whose spill we record.
+    """
     best = low
     lo, hi = low, high
+    boundary = high_probe  # smallest failing probe seen so far
     while hi - lo > step:
         mid = _snap_down(lo + (hi - lo) // 2, step)
         if mid <= lo:
             mid = lo + step
         log(f"  probe ctx {mid} (window {lo}..{hi})")
-        if _probe(client, settings, model, mid).fits:
+        probe = _probe(client, settings, model, mid)
+        if probe.fits:
             best = mid
             lo = mid
         else:
             hi = mid
-    return best
+            boundary = probe
+    return best, boundary

@@ -165,6 +165,11 @@ All flags also work as `CTX_SWEEP_*` environment variables, in the shell or a `.
 - "Capability" in the recommendation is a parameter-count proxy. The DB leaves room to join your
   own eval scores later.
 - Run the sweep with docling **not** running; the reserve models its future footprint.
+- The results record **spillover** at the overflow boundary: `spillover_ctx` (the first grid step
+  above the fitting limit) and `spillover_mb` (how much would spill into system RAM there — shown as
+  `SPILL@+1` in `report`). It's empty when the model fits at its architecture max. The winning
+  context itself has zero spill by construction, so this quantifies the cost of pushing one step
+  further. Opening an older `results.db` migrates it in place (new columns backfilled as empty).
 
 ## Dev
 

@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS runs (
     max_fitting_ctx         INTEGER NOT NULL,
     vram_used_mb            INTEGER,
     vram_free_mb            INTEGER,
+    spillover_ctx           INTEGER,
+    spillover_mb            INTEGER,
     input_tokens_per_s      REAL,
     output_tokens_per_s     REAL,
     prompt_eval_count       INTEGER,
@@ -32,6 +34,12 @@ CREATE TABLE IF NOT EXISTS runs (
     PRIMARY KEY (model, kv_cache_type, reserve_gb)
 );
 """
+
+# Columns added after the first schema, for additively migrating older DBs (see Store._migrate).
+_ADDED_COLUMNS = {
+    "spillover_ctx": "INTEGER",
+    "spillover_mb": "INTEGER",
+}
 
 
 @dataclass
@@ -48,6 +56,8 @@ class RunResult:
     max_fitting_ctx: int
     vram_used_mb: int | None = None
     vram_free_mb: int | None = None
+    spillover_ctx: int | None = None  # first probed ctx above the limit that didn't fit (or None)
+    spillover_mb: int | None = None  # system-RAM MB resident there (size - size_vram)
     input_tokens_per_s: float | None = None
     output_tokens_per_s: float | None = None
     prompt_eval_count: int | None = None
@@ -69,7 +79,15 @@ class Store:
         self._conn = sqlite3.connect(db_path)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute(_SCHEMA)
+        self._migrate()
         self._conn.commit()
+
+    def _migrate(self) -> None:
+        """Additively add columns a DB from an earlier schema lacks (keeps existing rows)."""
+        existing = {row[1] for row in self._conn.execute("PRAGMA table_info(runs)")}
+        for col, decl in _ADDED_COLUMNS.items():
+            if col not in existing:
+                self._conn.execute(f"ALTER TABLE runs ADD COLUMN {col} {decl}")
 
     def close(self) -> None:
         self._conn.close()

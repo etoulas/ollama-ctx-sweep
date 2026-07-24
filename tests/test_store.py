@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import sqlite3
 from typing import Any
 
 from ctx_sweep.store import RunResult, Store, export_csv
@@ -51,6 +52,51 @@ def test_different_kv_type_is_a_separate_row(tmp_path):
         s.upsert(_result("qwen:14b", kv_cache_type="f16"))
         rows = s.all_results()
     assert len(rows) == 2
+
+
+def test_spillover_columns_roundtrip(tmp_path):
+    db = tmp_path / "r.db"
+    with Store(db) as s:
+        s.upsert(_result("qwen:14b", spillover_ctx=30720, spillover_mb=5722))
+        rows = s.all_results()
+    assert rows[0]["spillover_ctx"] == 30720
+    assert rows[0]["spillover_mb"] == 5722
+
+
+# The full schema as it was *before* the spillover columns were added (all original columns).
+_OLD_SCHEMA = """
+CREATE TABLE runs (
+    model TEXT NOT NULL, quant TEXT, params_b REAL, arch_max_ctx INTEGER,
+    kv_cache_type TEXT NOT NULL, flash_attention INTEGER NOT NULL, reserve_gb REAL NOT NULL,
+    max_fitting_ctx INTEGER NOT NULL, vram_used_mb INTEGER, vram_free_mb INTEGER,
+    input_tokens_per_s REAL, output_tokens_per_s REAL, prompt_eval_count INTEGER,
+    prompt_eval_duration_ns INTEGER, eval_count INTEGER, eval_duration_ns INTEGER,
+    ollama_version TEXT, gpu_name TEXT, measured_at TEXT NOT NULL,
+    PRIMARY KEY (model, kv_cache_type, reserve_gb)
+);
+"""
+
+
+def test_migration_adds_columns_to_old_db(tmp_path):
+    db = tmp_path / "old.db"
+    # Simulate a DB created before spillover columns existed.
+    conn = sqlite3.connect(db)
+    conn.execute(_OLD_SCHEMA)
+    conn.execute(
+        "INSERT INTO runs (model, kv_cache_type, reserve_gb, flash_attention, max_fitting_ctx, "
+        "measured_at) VALUES ('legacy:7b', 'q8_0', 2.0, 1, 8192, '2026-01-01T00:00:00')"
+    )
+    conn.commit()
+    conn.close()
+
+    # Opening it migrates additively; the legacy row survives and new upserts work.
+    with Store(db) as s:
+        cols = {r[1] for r in s._conn.execute("PRAGMA table_info(runs)")}
+        assert {"spillover_ctx", "spillover_mb"} <= cols
+        s.upsert(_result("new:14b", spillover_mb=1234))
+        rows = {r["model"]: r for r in s.all_results()}
+    assert rows["legacy:7b"]["spillover_mb"] is None  # backfilled as NULL
+    assert rows["new:14b"]["spillover_mb"] == 1234
 
 
 def test_export_csv_roundtrip(tmp_path):

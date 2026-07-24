@@ -110,7 +110,7 @@ All dataclasses. Fields listed with types.
 
 **`FitProbe`** — outcome of loading at one `num_ctx`:
 - `num_ctx: int`, `fully_on_gpu: bool`, `vram_free_mb: int | None`, `vram_used_mb: int | None`,
-  `reserve_ok: bool`
+  `reserve_ok: bool`, `spill_mb: int | None` (system-RAM MB = `size − size_vram`; 0 when fully on GPU)
 - `.fits -> bool` = `fully_on_gpu and reserve_ok`
 
 ### `store.py` — `RunResult` and the `runs` SQLite table
@@ -131,6 +131,8 @@ compare f16 vs q8_0 without overwriting). Columns:
 | `max_fitting_ctx` | INTEGER | **the result.** 0 = doesn't fit even at `min_ctx` |
 | `vram_used_mb` | INTEGER | model VRAM at the winning ctx (from `/api/ps size_vram`) |
 | `vram_free_mb` | INTEGER | free VRAM at the winning ctx (from nvidia-smi) |
+| `spillover_ctx` | INTEGER | smallest probed ctx that *didn't* fit (= `max_fitting_ctx + ctx_step`), or NULL if the model fit at its arch max; `min_ctx` when nothing fit |
+| `spillover_mb` | INTEGER | system-RAM MB resident at `spillover_ctx` (`size − size_vram`) — "push one step higher and this much spills" |
 | `input_tokens_per_s` | REAL | prompt-eval rate at winning ctx |
 | `output_tokens_per_s` | REAL | generation rate at winning ctx |
 | `prompt_eval_count` / `prompt_eval_duration_ns` | INTEGER | raw counters (audit) |
@@ -141,6 +143,12 @@ compare f16 vs q8_0 without overwriting). Columns:
 
 `export_csv(rows, path)` writes all columns (order derived from `RunResult` fields, so it stays in
 sync automatically).
+
+**Additive migration.** `Store.__init__` runs `CREATE TABLE IF NOT EXISTS` then `_migrate()`, which
+reads `PRAGMA table_info(runs)` and `ALTER TABLE … ADD COLUMN` for any column in `_ADDED_COLUMNS`
+that a pre-existing DB lacks (`spillover_ctx`, `spillover_mb` so far). This lets new columns land on
+old DBs without dropping rows — add the column to `_SCHEMA`, the `RunResult` dataclass, *and*
+`_ADDED_COLUMNS` when extending.
 
 ### `config.py` — `Settings` (pydantic-settings, env prefix `CTX_SWEEP_`)
 
@@ -160,10 +168,14 @@ For one model (`ollama.py:ModelInfo` in, `store.py:RunResult` out):
 1. `high = snap_down(min(arch_max_ctx, max_ctx_cap), step)`, `low = snap_down(min_ctx, step)`.
    `_snap_down(v, step) = max(step, (v // step) * step)` keeps every probed value on the grid.
 2. **Probe `low`.** If it doesn't fit → return `RunResult` with `max_fitting_ctx = 0` (model
-   unusable within the reserve; no throughput measured).
-3. **Probe `high`.** If it fits → `best = high` (done). Else **binary-search** `(low, high]`:
-   invariant *low fits, high doesn't*; converge until `hi - lo <= step`; `best` = largest probed
-   value that fit. Result is within one `ctx_step` of the true limit.
+   unusable within the reserve; no throughput measured), recording `spillover_ctx = low` and its
+   `spill_mb`.
+3. **Probe `high`.** If it fits → `best = high` (done; no overflow, so `spillover_*` stay NULL). Else
+   **binary-search** `(low, high]`: invariant *low fits, high doesn't*; converge until
+   `hi - lo <= step`; `best` = largest probed value that fit. Result is within one `ctx_step` of the
+   true limit. The search also returns the **boundary probe** — the smallest failing ctx
+   (`= best + step`) — whose `spill_mb` becomes `spillover_mb` (winning-ctx spill is always 0, so the
+   only informative spill is at this overflow point).
 4. **Throughput:** one `generate` at `best` with the fixed `bench_prompt` and
    `bench_num_predict=128` (fit probes use `num_predict=1`, too short to measure gen speed).
    Record tok/s + raw counters + VRAM at that real context.
