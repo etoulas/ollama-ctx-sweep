@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -78,6 +78,17 @@ class Settings(BaseSettings):
     # --- Timeouts (seconds) ---
     load_timeout_s: float = Field(default=300.0, gt=0)
     server_start_timeout_s: float = Field(default=60.0, gt=0)
+
+    # --- Open WebUI (push-webui command) ---
+    openwebui_url: str | None = Field(
+        default=None,
+        description="Base URL of the Open WebUI instance, e.g. http://localhost:3000.",
+    )
+    openwebui_api_key: SecretStr | None = Field(
+        default=None,
+        description="Open WebUI **admin** API key (Settings → Account). Never logged.",
+    )
+    openwebui_timeout_s: float = Field(default=30.0, gt=0)
 
     # --- Output ---
     db_path: Path = Field(default=Path("results.db"), description="SQLite output database.")

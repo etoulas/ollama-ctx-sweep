@@ -9,8 +9,17 @@ from pathlib import Path
 from typing import Any
 
 from .config import Settings
+from .modelfile import (
+    ModelfileError,
+    build_modelfile,
+    filter_results,
+    modelfile_filename,
+    partition_fitting,
+    select_result,
+)
 from .nvidia import query_gpu
 from .ollama import OllamaClient, OllamaConnectionError
+from .openwebui import OpenWebUIClient, OpenWebUIError, plan_updates
 from .report import render
 from .server import auto_server, managed_server
 from .store import Store, export_csv
@@ -63,6 +72,50 @@ def _build_parser() -> argparse.ArgumentParser:
     report = sub.add_parser("report", parents=[common], help="Print stored results + pick.")
     report.add_argument("--threshold", type=int, help="Min ctx for the recommendation.")
     report.add_argument("--csv", help="Also write all rows to this CSV file.")
+
+    mf = sub.add_parser(
+        "modelfile", parents=[common], help="Emit Ollama Modelfile(s) from stored results."
+    )
+    mf.add_argument(
+        "model", nargs="?", help="Model tag to generate a Modelfile for (omit with --all)."
+    )
+    mf.add_argument(
+        "--all",
+        action="store_true",
+        help="Export a Modelfile for every stored run (into --out-dir), skipping non-fitting ones.",
+    )
+    mf.add_argument(
+        "--reserve-gb",
+        type=float,
+        help="Select rows measured with this VRAM reserve (e.g. 1 for 1 GiB spare).",
+    )
+    mf.add_argument("--kv-cache-type", help="Select rows measured with this KV cache type.")
+    mf.add_argument(
+        "-o", "--output", help="Single mode: write the Modelfile here instead of stdout."
+    )
+    mf.add_argument("--out-dir", help="Batch mode (--all): directory to write the Modelfiles into.")
+
+    push = sub.add_parser(
+        "push-webui",
+        parents=[common],
+        help="Write swept context sizes into Open WebUI's per-model settings.",
+    )
+    push.add_argument("--webui-url", help="Open WebUI base URL (or CTX_SWEEP_OPENWEBUI_URL).")
+    push.add_argument(
+        "--webui-api-key", help="Open WebUI admin API key (or CTX_SWEEP_OPENWEBUI_API_KEY)."
+    )
+    push.add_argument(
+        "--reserve-gb",
+        type=float,
+        help="Push the slice measured with this VRAM reserve (one row per model).",
+    )
+    push.add_argument("--kv-cache-type", help="Narrow the slice to this KV cache type.")
+    push.add_argument("--only", nargs="*", help="Restrict to these model tags (default: all).")
+    push.add_argument(
+        "--apply",
+        action="store_true",
+        help="Actually write to Open WebUI. Without it, print the diff and change nothing.",
+    )
     return p
 
 
@@ -77,6 +130,8 @@ def _settings_from_args(args: argparse.Namespace) -> Settings:
         ("max_ctx_cap", "max_ctx_cap"),
         ("ctx_step", "ctx_step"),
         ("threshold", "recommend_threshold_ctx"),
+        ("webui_url", "openwebui_url"),
+        ("webui_api_key", "openwebui_api_key"),
     ]:
         value = getattr(args, attr, None)
         if value is not None:
@@ -104,6 +159,137 @@ def _cmd_list_models(settings: Settings) -> int:
     return 0
 
 
+def _cmd_modelfile(settings: Settings, args: argparse.Namespace) -> int:
+    """Emit a single Modelfile, or (with --all) one per stored run into a directory."""
+    with Store(settings.db_path) as store:
+        rows = store.all_results()
+
+    if getattr(args, "all", False):
+        if args.model:
+            raise ModelfileError("Pass a model tag OR --all, not both.")
+        return _export_all(rows, args)
+
+    if not args.model:
+        raise ModelfileError("Specify a model tag, or use --all to export every stored run.")
+
+    row = select_result(
+        rows,
+        args.model,
+        reserve_gb=getattr(args, "reserve_gb", None),
+        kv_cache_type=getattr(args, "kv_cache_type", None),
+    )
+    content = build_modelfile(row)
+    if getattr(args, "output", None):
+        path = Path(args.output)
+        path.write_text(content, encoding="utf-8")
+        logger.info(
+            "Wrote Modelfile for %s (num_ctx %d) to %s",
+            row["model"],
+            row["max_fitting_ctx"],
+            path,
+        )
+        print(f"Wrote Modelfile to {path}")
+    else:
+        print(content, end="")
+    return 0
+
+
+def _export_all(rows: list[Any], args: argparse.Namespace) -> int:
+    """Write one Modelfile per fitting run into --out-dir; skip non-fitting ones (no error)."""
+    if not getattr(args, "out_dir", None):
+        raise ModelfileError("--all needs --out-dir to say where to write the Modelfiles.")
+    selected = filter_results(
+        rows,
+        reserve_gb=getattr(args, "reserve_gb", None),
+        kv_cache_type=getattr(args, "kv_cache_type", None),
+    )
+    if not selected:
+        raise ModelfileError("No stored results match the given filters.")
+
+    fits, skipped = partition_fitting(selected)
+    for r in skipped:
+        logger.info(
+            "Skipping %s (reserve=%g GiB, kv=%s): did not fit at any context — no Modelfile.",
+            r["model"],
+            r["reserve_gb"],
+            r["kv_cache_type"],
+        )
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for r in fits:
+        path = out_dir / modelfile_filename(r)
+        path.write_text(build_modelfile(r), encoding="utf-8")
+        logger.info("Wrote %s (num_ctx %d)", path, r["max_fitting_ctx"])
+
+    print(f"Wrote {len(fits)} Modelfile(s) to {out_dir} ({len(skipped)} skipped, did not fit).")
+    return 0
+
+
+def _one_row_per_model(rows: list[Any]) -> list[Any]:
+    """Ensure the slice has at most one result per model; else ask the user to narrow it."""
+    seen: dict[str, Any] = {}
+    for r in rows:
+        other = seen.get(r["model"])
+        if other is not None:
+            raise OpenWebUIError(
+                f"Multiple stored results for {r['model']!r} match "
+                f"(e.g. reserve={other['reserve_gb']:g}/kv={other['kv_cache_type']} and "
+                f"reserve={r['reserve_gb']:g}/kv={r['kv_cache_type']}). "
+                f"Narrow with --reserve-gb / --kv-cache-type."
+            )
+        seen[r["model"]] = r
+    return list(seen.values())
+
+
+def _cmd_push_webui(settings: Settings, args: argparse.Namespace) -> int:
+    """Preview (or, with --apply, perform) writing swept num_ctx into Open WebUI."""
+    if not settings.openwebui_url or not settings.openwebui_api_key:
+        raise OpenWebUIError(
+            "Open WebUI URL and admin API key are required. Set --webui-url / --webui-api-key "
+            "or CTX_SWEEP_OPENWEBUI_URL / CTX_SWEEP_OPENWEBUI_API_KEY."
+        )
+
+    with Store(settings.db_path) as store:
+        rows = store.all_results()
+    selected = filter_results(
+        rows,
+        reserve_gb=getattr(args, "reserve_gb", None),
+        kv_cache_type=getattr(args, "kv_cache_type", None),
+    )
+    only = getattr(args, "only", None)
+    if only:
+        wanted = set(only)
+        selected = [r for r in selected if r["model"] in wanted]
+    fits, non_fitting = partition_fitting(selected)
+    for r in non_fitting:
+        logger.info("Skipping %s: did not fit at any context — nothing to push.", r["model"])
+    fits = _one_row_per_model(fits)
+    if not fits:
+        raise OpenWebUIError("No fitting results match the given filters; nothing to push.")
+
+    with OpenWebUIClient(
+        settings.openwebui_url,
+        settings.openwebui_api_key.get_secret_value(),
+        timeout_s=settings.openwebui_timeout_s,
+    ) as client:
+        logger.info("Fetching current models from %s", settings.openwebui_url)
+        existing = client.export_models()
+        plan = plan_updates(fits, existing)
+        print(plan.render())
+
+        if not args.apply:
+            print("\n(preview only — re-run with --apply to write these changes)")
+            return 0
+        if not plan.changes:
+            print("\nNothing to apply.")
+            return 0
+        logger.info("Applying %d change(s) to Open WebUI", len(plan.changes))
+        client.import_models(plan.to_import())
+    print(f"\nUpdated {len(plan.changes)} model(s) in Open WebUI.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     _configure_logging(getattr(args, "verbose", False))
@@ -121,9 +307,16 @@ def main(argv: list[str] | None = None) -> int:
                 n = export_csv(rows, csv_path)
                 print(f"\nWrote {n} row(s) to {csv_path}")
             return 0
+        if args.command == "modelfile":
+            return _cmd_modelfile(settings, args)
+        if args.command == "push-webui":
+            return _cmd_push_webui(settings, args)
         if args.command == "run":
             return _run(settings, only=getattr(args, "only", None))
     except OllamaConnectionError as exc:
+        logger.error("%s", exc)
+        return 1
+    except (ModelfileError, OpenWebUIError) as exc:
         logger.error("%s", exc)
         return 1
     except RuntimeError as exc:

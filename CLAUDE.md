@@ -26,6 +26,8 @@ uv run ty check                           # type check
 uv run ctx-sweep list-models
 uv run ctx-sweep run --only <model> --reserve-gb 4
 uv run ctx-sweep report --csv results.csv --threshold 8192
+uv run ctx-sweep modelfile <model> --reserve-gb 1   # emit Modelfile for that stored row
+uv run ctx-sweep push-webui --reserve-gb 1 [--apply] # write num_ctx into Open WebUI (needs env creds)
 ```
 
 CLI flags go **after** the subcommand (argparse parent-parser quirk): `ctx-sweep list-models -v --host …`.
@@ -59,6 +61,11 @@ separate **Linux GPU box**. So:
   Keep the sweep isolated; serving trade-offs (e.g. co-loading an embedder) belong in docs, not here.
 - **Embedding models are skipped** in `run` via `ModelInfo.supports_completion` (from `/api/show`
   capabilities) — they 400 on `/api/generate`.
+- **`push-webui` writes only `params.num_ctx`** into Open WebUI, via an export→merge→import
+  round-trip (`openwebui.py`). It **updates existing models only** (matched by `id == ollama tag`),
+  echoes every other field back verbatim (so it's agnostic to the `access_control`-vs-`access_grants`
+  version split), and is **preview-by-default** (`--apply` writes). Admin API key via
+  `CTX_SWEEP_OPENWEBUI_API_KEY` (`SecretStr`, never logged). Talks to Open WebUI, not Ollama.
 - **Output discipline:** logging → stderr, program data (tables, CSV notice) → stdout, so results
   pipe cleanly. Ollama durations are **nanoseconds** (divide by 1e9).
 
