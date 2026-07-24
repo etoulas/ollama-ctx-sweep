@@ -61,10 +61,13 @@ separate **Linux GPU box**. So:
   Keep the sweep isolated; serving trade-offs (e.g. co-loading an embedder) belong in docs, not here.
 - **Embedding models are skipped** in `run` via `ModelInfo.supports_completion` (from `/api/show`
   capabilities) — they 400 on `/api/generate`.
-- **`push-webui` writes only `params.num_ctx`** into Open WebUI, via an export→merge→import
-  round-trip (`openwebui.py`). It **updates existing models only** (matched by `id == ollama tag`),
-  echoes every other field back verbatim (so it's agnostic to the `access_control`-vs-`access_grants`
-  version split), and is **preview-by-default** (`--apply` writes). Admin API key via
+- **`push-webui` writes only `params.num_ctx`** into Open WebUI (`openwebui.py`). It **reads
+  `GET /api/v1/models/base`** (base-model overrides: `id == ollama tag`, `base_model_id == null`) —
+  **not `/export`**, which filters to derived models (`base_model_id != None`) and so hides every
+  Ollama override (the "all models not in Open WebUI" bug). It **updates existing models only** and
+  writes a **minimal `{id, params}`** that `/import` merges over the stored row server-side (leaves
+  name/meta/access/base_model_id intact, and sidesteps the `access_control`-vs-`access_grants`
+  version split). **Preview-by-default** (`--apply` writes). Admin API key via
   `CTX_SWEEP_OPENWEBUI_API_KEY` (`SecretStr`, never logged). Talks to Open WebUI, not Ollama.
 - **Output discipline:** logging → stderr, program data (tables, CSV notice) → stdout, so results
   pipe cleanly. Ollama durations are **nanoseconds** (divide by 1e9).

@@ -3,3 +3,4 @@ __pycache__/
 *.pyc
 results.db
 .env
+open-webui-models.json

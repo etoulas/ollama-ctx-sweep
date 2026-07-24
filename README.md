@@ -118,11 +118,12 @@ uv run ctx-sweep push-webui --reserve-gb 1 --apply
   the push needs exactly one result row per model. `--only <tags…>` restricts which models.
 - **Preview by default:** a normal run prints `model: old => new`, plus which models are already
   correct and which were skipped. `--apply` performs the change (a bulk, additive upsert).
-- **Update-existing-only:** it updates models that already exist in Open WebUI (matched by
-  `id == <ollama tag>`, i.e. the Admin per-model overrides). A base model you've never opened in
-  Admin isn't stored yet, so it's reported as skipped — create it once in Admin to have it managed.
-- **Only `num_ctx` is touched:** every other field of each model is read back and rewritten
-  verbatim, so the push is safe across Open WebUI versions and never disturbs your other settings.
+- **Update-existing-only:** it updates models that already exist in Open WebUI (the Admin per-model
+  overrides, matched by `id == <ollama tag>`). A base model you've never opened in Admin isn't
+  stored yet, so it's reported as skipped — create it once in Admin to have it managed.
+- **Only `num_ctx` is touched:** the push sends a minimal `{id, params}` that Open WebUI merges over
+  the stored model, so your model's name, description, access and everything else are left exactly
+  as they were — and it's safe across Open WebUI versions.
 
 ### Useful flags
 

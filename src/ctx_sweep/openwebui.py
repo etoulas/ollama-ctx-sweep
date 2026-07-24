@@ -1,30 +1,41 @@
 """Push swept context sizes into Open WebUI's per-model settings.
 
 Open WebUI keeps its own per-model context size at ``params.num_ctx`` (the Admin → Settings →
-Models "Advanced Params → num_ctx"). It exposes the model table over a small REST API. We write each
-result by a **round-trip**: export the live model objects, change *only* ``params.num_ctx`` on the
-ones that match a swept model, and bulk-import them back.
+Models "Advanced Params → num_ctx"). It exposes the model table over a small REST API. We read the
+live models, work out which need a different ``num_ctx``, and write those back.
 
-Why only that one field: Open WebUI's access-control representation changed across versions
-(``access_control`` dict on tagged releases vs. an ``access_grants`` list on ``main``). By echoing
-every other field of each object back verbatim, we never have to construct it — the push is
-agnostic to the instance's version.
+**Read from ``/base``, not ``/export``.** An Ollama model customized in Admin is stored as a
+*base-model override* — a row whose ``id`` is the Ollama tag and whose ``base_model_id`` is
+``null``. But ``GET /export`` calls ``Models.get_models()``, which filters ``base_model_id != None``
+(it returns only *derived* models), so those overrides never appear there. ``GET /base`` (admin,
+``Models.get_base_models()``) returns exactly the ``base_model_id IS NULL`` rows — our targets. We
+fall back to ``/export`` for older servers where ``/base`` doesn't exist.
+
+**Write a minimal ``{id, params}`` payload.** ``POST /import`` upserts by ``id``; for an existing
+row it does ``ModelForm(**{**existing.model_dump(), **payload})`` — i.e. it *merges our payload over
+the stored row server-side* and only touches ``access_grants`` if we include that key. So sending
+just ``{id, params}`` updates ``num_ctx`` while leaving name/meta/access/base_model_id untouched —
+no need to echo the whole object, and no risk of disturbing ACLs or hitting the
+``access_control``-vs-``access_grants`` version differences.
 
 **Update-existing-only:** a base model never edited in Admin isn't a stored row, so it won't appear
-in ``export`` and is reported as skipped (create it once in Admin to have it updated).
+in ``/base`` and is reported as skipped (create it once in Admin to have it updated).
 """
 
 from __future__ import annotations
 
-import copy
 import logging
 from dataclasses import dataclass
+from typing import Any
 
 import httpx
 
 logger = logging.getLogger(__name__)
 
 _MODELS_BASE = "/api/v1/models"
+_BASE_PATH = f"{_MODELS_BASE}/base"
+_EXPORT_PATH = f"{_MODELS_BASE}/export"
+_IMPORT_PATH = f"{_MODELS_BASE}/import"
 
 
 class OpenWebUIError(RuntimeError):
@@ -47,7 +58,7 @@ class OpenWebUIConnectionError(OpenWebUIError):
 
 @dataclass(frozen=True)
 class Change:
-    """One model whose ``num_ctx`` will change; ``payload`` is the full object to import back."""
+    """One model whose ``num_ctx`` changes; ``payload`` is the minimal {id, params} to import."""
 
     model_id: str
     old_ctx: int | None
@@ -64,7 +75,7 @@ class UpdatePlan:
     unmatched: list[str]  # swept tags with no Open WebUI model (skipped)
 
     def to_import(self) -> list[dict]:
-        """The model objects to send to /import — only the ones that actually change."""
+        """The {id, params} payloads to send to /import — only the ones that actually change."""
         return [c.payload for c in self.changes]
 
     def render(self) -> str:
@@ -97,8 +108,10 @@ def plan_updates(results: list, existing: list[dict]) -> UpdatePlan:
     """Diff swept results against the current Open WebUI models.
 
     ``results`` are result rows (need ``["model"]`` and ``["max_fitting_ctx"]``); ``existing`` are
-    model objects from ``export``. A swept model matches the Open WebUI model whose ``id`` equals
-    the Ollama tag (how Admin per-model overrides are keyed). Only ``params.num_ctx`` is touched.
+    model objects from ``/base``. A swept model matches the Open WebUI model whose ``id`` equals the
+    Ollama tag (how Admin base-model overrides are keyed). The change payload is a minimal
+    ``{id, params}`` — existing ``params`` plus the new ``num_ctx`` — that ``/import`` merges over
+    the stored row, so nothing else is disturbed.
     """
     by_id = {m["id"]: m for m in existing if "id" in m}
     changes: list[Change] = []
@@ -112,16 +125,13 @@ def plan_updates(results: list, existing: list[dict]) -> UpdatePlan:
         if model is None:
             unmatched.append(tag)
             continue
-        old_ctx = (model.get("params") or {}).get("num_ctx")
+        existing_params = model.get("params")
+        existing_params = existing_params if isinstance(existing_params, dict) else {}
+        old_ctx = existing_params.get("num_ctx")
         if old_ctx == new_ctx:
             unchanged.append((tag, new_ctx))
             continue
-        payload = copy.deepcopy(model)
-        params = payload.get("params")
-        if not isinstance(params, dict):
-            params = {}
-        params["num_ctx"] = new_ctx
-        payload["params"] = params
+        payload = {"id": tag, "params": {**existing_params, "num_ctx": new_ctx}}
         changes.append(Change(model_id=tag, old_ctx=old_ctx, new_ctx=new_ctx, payload=payload))
 
     return UpdatePlan(changes=changes, unchanged=unchanged, unmatched=unmatched)
@@ -176,20 +186,31 @@ class OpenWebUIClient:
             raise OpenWebUIConnectionError(self._base_url) from exc
         return r
 
-    def export_models(self) -> list[dict]:
-        """All custom models (admin key returns every model)."""
-        r = self._get(f"{_MODELS_BASE}/export")
-        self._raise_for_status(r, "export")
-        data = r.json()
+    @staticmethod
+    def _as_list(data: Any, action: str) -> list[dict]:
         if isinstance(data, dict) and "models" in data:  # tolerate a wrapped shape
             data = data["models"]
         if not isinstance(data, list):
-            raise OpenWebUIError("Unexpected response from Open WebUI export (expected a list).")
+            raise OpenWebUIError(f"Unexpected response from Open WebUI {action} (expected a list).")
         return data
+
+    def fetch_base_models(self) -> list[dict]:
+        """The base-model rows (``base_model_id`` null) — the Admin per-model overrides we update.
+
+        Uses ``GET /base``; on older servers that lack it (404), falls back to ``GET /export``.
+        """
+        r = self._get(_BASE_PATH)
+        if r.status_code == 404:  # older Open WebUI without /base — fall back to /export
+            logger.debug("/base not found; falling back to /export")
+            r = self._get(_EXPORT_PATH)
+            self._raise_for_status(r, "export")
+            return self._as_list(r.json(), "export")
+        self._raise_for_status(r, "base-model listing")
+        return self._as_list(r.json(), "base-model listing")
 
     def import_models(self, models: list[dict]) -> None:
         """Bulk upsert (additive; matched by id). No-op when ``models`` is empty."""
         if not models:
             return
-        r = self._post(f"{_MODELS_BASE}/import", {"models": models})
+        r = self._post(_IMPORT_PATH, {"models": models})
         self._raise_for_status(r, "import")

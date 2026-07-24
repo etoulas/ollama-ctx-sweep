@@ -262,21 +262,30 @@ the Admin → Settings → Models "Advanced Params → num_ctx" (instance-wide, 
 local DB and talks to Open WebUI's REST API; **no Ollama/GPU involved**, so it's unit-tested with a
 `FakeWebUIClient`.
 
-**Mechanism — export → merge only `params.num_ctx` → import.** `OpenWebUIClient.export_models()`
-(`GET /api/v1/models/export`) pulls the live model objects; `plan_updates(results, existing)` (pure,
-HTTP-free) diffs them, and `import_models()` (`POST /api/v1/models/import`, body `{"models": […]}`,
-an **additive upsert matched by `id`**) writes back only the changed objects. Auth is
+**Mechanism — read `/base`, diff, write a minimal `{id, params}` via `/import`.**
+`OpenWebUIClient.fetch_base_models()` pulls the live models; `plan_updates(results, existing)` (pure,
+HTTP-free) diffs them; `import_models()` (`POST /api/v1/models/import`, body `{"models": […]}`, an
+**additive upsert matched by `id`**) writes only the changed models. Auth is
 `Authorization: Bearer <admin key>`.
 
+- **Read from `GET /api/v1/models/base`, not `/export`.** An Ollama model customized in Admin is a
+  *base-model override*: a row with `id == <ollama tag>` and `base_model_id == null`. `/export`
+  calls `Models.get_models()`, which filters `base_model_id != None` (**derived models only**), so
+  those overrides are invisible there — the original bug where every model showed as "not in Open
+  WebUI". `/base` (`Models.get_base_models()`, admin) returns exactly the `base_model_id IS NULL`
+  rows. `fetch_base_models()` falls back to `/export` on 404 for older servers that predate `/base`.
+- **Write a minimal `{id, params}`, not the whole object.** `/import`'s update path is
+  `ModelForm(**{**existing.model_dump(), **payload})` — it **merges our payload over the stored row
+  server-side** and only touches `access_grants` if we include that key. So sending
+  `{id, params: {…existing…, num_ctx}}` updates just the context size, leaving
+  name/meta/access/base_model_id untouched. This also sidesteps the `access_control`-vs-
+  `access_grants` version split entirely — we never send that field.
+
 Load-bearing decisions (see §11 too):
-- **Only `params.num_ctx` is written; every other field is echoed back verbatim.** Open WebUI's
-  access field changed across versions (`access_control` dict on tagged releases vs. an
-  `access_grants` list on `main`); by never constructing it, the push is version-agnostic.
-- **Update-existing-only.** Match is `existing.id == RunResult.model` (the Ollama tag; how Admin
-  per-model overrides are keyed). A base model never edited in Admin isn't a stored row → not in
-  `export` → reported as *unmatched/skipped*, never created. `plan_updates` partitions into
-  `changes` / `unchanged` / `unmatched`; `UpdatePlan.render()` is the preview, `.to_import()` feeds
-  the write.
+- **Update-existing-only.** Match is `existing.id == RunResult.model` (the Ollama tag). A base model
+  never edited in Admin isn't a stored row → not in `/base` → reported as *unmatched/skipped*, never
+  created. `plan_updates` partitions into `changes` / `unchanged` / `unmatched`;
+  `UpdatePlan.render()` is the preview, `.to_import()` feeds the write.
 - **One slice per push.** `filter_results` (reused from `modelfile.py`) narrows by
   `--reserve-gb`/`--kv-cache-type`; `_one_row_per_model` (in `__main__.py`) errors if a model still
   has >1 row, telling the user to narrow. Non-fitting rows (`max_fitting_ctx == 0`) are dropped by

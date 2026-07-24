@@ -274,7 +274,7 @@ def _cmd_push_webui(settings: Settings, args: argparse.Namespace) -> int:
         timeout_s=settings.openwebui_timeout_s,
     ) as client:
         logger.info("Fetching current models from %s", settings.openwebui_url)
-        existing = client.export_models()
+        existing = client.fetch_base_models()
         plan = plan_updates(fits, existing)
         print(plan.render())
 
