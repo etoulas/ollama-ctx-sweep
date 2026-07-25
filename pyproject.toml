@@ -12,6 +12,7 @@ dependencies = [
 
 [project.scripts]
 ctx-sweep = "ctx_sweep.__main__:main"
+moe-sweep = "ctx_sweep.moe.__main__:main"
 
 [build-system]
 requires = ["hatchling"]

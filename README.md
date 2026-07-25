@@ -1,4 +1,14 @@
-# ctx-sweep
+# ctx-sweep / moe-sweep
+
+Two sibling CLIs for sizing local LLM context on a 16 GB RTX 4060 Ti, sharing one `results.db`:
+
+- **`ctx-sweep`** (Ollama) — the largest context that fits **entirely in VRAM**, per model.
+- **`moe-sweep`** (llama.cpp) — for **Mixture-of-Experts** models, the context × expert-offload
+  **frontier**: for each context, the *minimum* `--n-cpu-moe` that still runs, with throughput and
+  VRAM/RAM footprint. Full offload to GPU is the *wrong* goal for MoE — see
+  [`moe-sweep`](#moe-sweep-moe-offload--context-frontier-llamacpp) below.
+
+## ctx-sweep
 
 Find, for each Ollama model, the **largest context window (`num_ctx`) that still fits entirely in
 VRAM** — so you never spill into system RAM (which tanks tokens/s). Built for a 16 GB RTX 4060 Ti,
@@ -171,6 +181,86 @@ All flags also work as `CTX_SWEEP_*` environment variables, in the shell or a `.
   context itself has zero spill by construction, so this quantifies the cost of pushing one step
   further. Opening an older `results.db` migrates it in place (new columns backfilled as empty).
 
+## `moe-sweep`: MoE offload / context frontier (llama.cpp)
+
+For a **Mixture-of-Experts** model (e.g. `gemma-4-26B-A4B`: ~26B total / ~4B active, 128 experts),
+"largest context that fits 100% in VRAM" is the **wrong** question — and answering it produces
+actively harmful advice. The optimal operating point is *deliberate, targeted* offload of expert
+FFN tensors to system RAM while attention, norms, router and KV cache stay on the GPU. Layer-level
+offload drags latency-critical tensors along with the experts; the right control is **tensor-level**
+(`--n-cpu-moe`, or `-ot` regexes for finer steps).
+
+So `moe-sweep` maps a **two-dimensional frontier** instead of a single maximum: for each context
+size, it **binary-searches the minimum `--n-cpu-moe`** that loads *and runs a real benchmark*
+without CUDA OOM or blowing the host-RAM floor, then records throughput and VRAM/RAM. You pick a
+deliberate point on the speed-vs-context curve; the tool measures and reports, it doesn't decide.
+
+> **Requires the GPU box:** a CUDA `llama.cpp` build with `llama-server` on `PATH` (the tool
+> preflights `--n-cpu-moe` support), the RTX 4060 Ti, and Linux (`/proc/meminfo` drives the RAM
+> floor). Ollama is out of scope — it exposes no tensor-level offload control.
+
+```bash
+# Coarse frontier over the default contexts (16384 … 262144)
+uv run moe-sweep --model unsloth/gemma-4-26B-A4B-it-qat-GGUF:UD-Q4_K_XL
+
+# A local GGUF, custom contexts, refine the winners with per-tensor -ot offload
+uv run moe-sweep --model /models/gemma.gguf --contexts 16384,32768,65536 --fine
+
+# Compare an MoE against a dense model on identical hardware + prompts
+uv run moe-sweep --model gemma-4-26B-A4B.gguf --model gemma-4-12b.gguf
+
+# Print the plan and start nothing
+uv run moe-sweep --model /models/gemma.gguf --dry-run
+
+# Resume an interrupted sweep (skips configs already in the DB); --force re-runs them
+uv run moe-sweep --model /models/gemma.gguf --resume
+
+# Regenerate REPORT.md from stored results, no sweep
+uv run moe-sweep --report-only
+```
+
+**How a run is judged (all must hold):** `llama-server` reaches healthy within the load timeout, a
+benchmark request completes end-to-end, no CUDA OOM appears in the logs, and host available RAM
+never drops below `--ram-floor-mb`. The benchmark prompt is **deterministic** and sized to ~80% of
+the context (a short prompt allocates the KV cache but never stresses it), generation is fixed-length
+at `temperature 0`, and each config is run `--repeats` times (median reported, warm-up discarded).
+
+**Output** (under `--output-dir`, default `./results`):
+
+- **`moe_runs`** table in `results.db` — one row per probed configuration (success *or* failure),
+  the source of truth for `--resume` and the report. **The Ollama `runs` table is never touched.**
+- **`results.jsonl`** — one object per run, appended incrementally (survives interruption).
+- **`REPORT.md`** — the frontier table, a reproducibility environment block (GPU/driver/CUDA/llama.cpp
+  version, model, all fixed params, idle VRAM baseline), three copy-pasteable `llama-server`
+  commands (**Max context**, **Balanced** knee, **Max speed**) using inference sampling
+  (`temp 1.0 / top_p 0.95 / top_k 64`), and a warnings section.
+- Per-run `llama-server` logs under `results/logs/`, retained for inspection.
+
+### Useful `moe-sweep` flags
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--model` | — (required, repeatable) | GGUF spec: local path or HF `repo:quant`. Repeat to compare |
+| `--contexts` | 16384,32768,65536,131072,262144 | context sizes to sweep |
+| `--layers` | auto (from GGUF) | `--n-cpu-moe` upper bound; needed if metadata can't be read |
+| `--repeats` / `--prompt-fill` / `--n-predict` | 3 / 0.8 / 256 | benchmark shape |
+| `--ram-floor-mb` | 1024 | abort a run before the host OOM-killer fires |
+| `--threads` / `--ubatch` / `--cache-type` | 4 / 256 / q8_0 | fixed llama.cpp params (held constant, recorded) |
+| `--spec-type` | off | optional speculative decoding (records acceptance rate) |
+| `--tps-floor` | 30 | Balanced-knee threshold in the report |
+| `--fine` | off | refine coarse winners with per-tensor `-ot` offload |
+| `--resume` / `--force` | off | skip / re-run configs already stored |
+| `--dry-run` / `--report-only` | off | print the plan / regenerate REPORT.md only |
+| `--host` / `--db` / `--output-dir` | :8080 / results.db / ./results | server URL and outputs |
+
+Fixed llama.cpp parameters (`-ngl 99 -fa on -t 4 --parallel 1 --cache-type-k/v q8_0 -ub 256`) are
+**held constant within a sweep and recorded** — a sweep with drifting fixed params is worthless.
+`--parallel 1` is not optional: any higher value multiplies KV allocation and silently invalidates
+the context axis. All flags also work as `CTX_SWEEP_MOE_*` env vars / `.env` entries.
+
+**Ctrl-C safety:** a SIGINT/SIGTERM handler kills the child `llama-server` before exit, and each run
+waits for VRAM to return to the idle baseline before the next — no orphan holding 14 GB of VRAM.
+
 ## Dev
 
 ```bash
@@ -180,5 +270,7 @@ uv run ty check
 uv run pytest
 ```
 
-The test suite is GPU-free: it drives the sweep against a fake Ollama client, so binary-search
-convergence, store/CSV, and the recommendation logic are all covered without a real server.
+The test suite is GPU-free: `ctx-sweep` drives a fake Ollama client, and `moe-sweep` fakes the
+`llama-server` process, HTTP client and resource monitor (`tests/moe/fakes.py`). Binary-search
+convergence (both tools), the success criteria, the store/JSONL/resume path, and report rendering
+are all covered without a GPU or a `llama.cpp` build.

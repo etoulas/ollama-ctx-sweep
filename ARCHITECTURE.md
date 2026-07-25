@@ -3,6 +3,11 @@
 > A guide for a future coding agent picking up this project. Read this first, then the
 > module it points you at. `README.md` covers end-user usage; this covers *how and why*.
 
+> **Two tools live here.** Sections 1–12b describe **`ctx-sweep`** (Ollama, "largest context fully
+> in VRAM"). **`moe-sweep`** (llama.cpp, the MoE offload/context *frontier*) is a separate sibling
+> under `src/ctx_sweep/moe/` — see **§13**. They share only the `.env` convention and the
+> `results.db` *file* (distinct tables: `runs` vs `moe_runs`).
+
 ## 1. Goal
 
 Given many Ollama models on a machine with a **16 GB RTX 4060 Ti**, find — per model — the
@@ -223,7 +228,7 @@ fixture (monkeypatches `sweep.query_gpu` to `None`). Coverage:
 
 ```bash
 uv sync
-uv run pytest              # 34 tests, ~0.1s, no GPU needed
+uv run pytest              # full suite (ctx-sweep + moe-sweep), ~0.5s, no GPU needed
 uv run ruff check .        # lint (line length 100)
 uv run ruff format .
 uv run ty check            # type check
@@ -310,3 +315,141 @@ Load-bearing decisions (see §11 too):
 
 - Sweep multiple kv-types in one run (f16 vs q8_0 vs q4_0) for side-by-side comparison.
 - A real `capability_score` column to join external eval results (currently params is the proxy).
+
+---
+
+## 13. `moe-sweep` — llama.cpp MoE offload / context frontier
+
+A separate CLI (`moe-sweep`, entry point `ctx_sweep.moe.__main__:main`) living in
+`src/ctx_sweep/moe/`. Spec: `SPEC-llamacpp-moe-sweep.md`. It shares nothing with the Ollama code
+above except the pydantic-settings pattern, `nvidia.query_gpu`, and the `results.db` *file*.
+
+### 13.1 Why it exists (the domain inversion)
+
+`ctx-sweep` treats any RAM spill as failure. For a **Mixture-of-Experts** model that is wrong:
+deliberate, *targeted* offload of expert FFN tensors (`ffn_*_exps`) to system RAM is the optimal
+operating point. Measured on the reference model: all experts on CPU (`--n-cpu-moe 30`) → ~6.6 gen
+t/s; a *tuned* offload → ~47 gen t/s. So the answer is a **2-D frontier** (context × minimum
+offload), not a 1-D maximum. **The monotonicity is inverted vs `ctx-sweep`:** higher offload ⇒ *more*
+likely to fit (more experts off the GPU), so the inner search looks for the *minimum* passing
+`--n-cpu-moe`, whereas `ctx-sweep` looks for the *maximum* passing `num_ctx`.
+
+### 13.2 Key domain facts (load-bearing)
+
+- **"Fits" is defined by a real run, not a load.** CUDA allocates lazily; OOM frequently hits on the
+  *first forward pass*, not at load. A probe therefore loads **and** processes an ~80%-context
+  deterministic prompt **and** generates tokens before declaring success. Success = healthy in time
+  **and** benchmark completed **and** no CUDA-OOM marker in the log **and** host `MemAvailable` never
+  below the floor (§4.2 of the spec).
+- **System RAM is the scarce resource** (16 GB box). A background thread watches `/proc/meminfo` and
+  aborts a run the moment `MemAvailable < ram_floor_mb` — we pre-empt the OOM killer, never rely on
+  it.
+- **Timings come from `llama-server`'s `/completion` JSON `timings` object**, parsed structurally —
+  not scraped from stderr, which drifts across llama.cpp versions.
+- **Fixed params are held constant and recorded** (`-ngl 99 -fa on -t 4 --parallel 1
+  --cache-type-k/v q8_0 -ub 256`). `--parallel 1` is mandatory: >1 multiplies KV allocation and
+  silently invalidates the context axis.
+- **Offload granularity:** coarse `--n-cpu-moe K` moves whole layers' experts (~0.47 GB steps for
+  the reference model); `--fine` refines the boundary layer with `-ot` regexes on individual tensor
+  groups (`ffn_up/gate/down_exps`, ~0.15 GB steps).
+- **Dense models collapse the offload axis** (expert_count 0 ⇒ only `--n-cpu-moe 0` probed; just the
+  context sweep applies). Same for an unknown layer count with no `--layers`.
+
+### 13.3 High-level flow
+
+```
+moe-sweep --model <spec> …
+  preflight()                         # llama-server on PATH? supports --n-cpu-moe? else fail fast
+  collect_environment()               # GPU/driver/CUDA, llama.cpp version, idle VRAM baseline
+  install_signal_handlers()           # SIGINT/SIGTERM → kill any live child before exit
+  for each model:
+    resolve_layers()                  # GGUF block_count/expert_count, or --layers
+    sweep_model():                    # OUTER: for context in sorted(contexts)
+        _search_min_offload()         #   INNER: binary-search MIN --n-cpu-moe that succeeds,
+                                      #          seeded from the previous context's winner
+        (each probe → run_config → persist to moe_runs + results.jsonl)
+        if --fine: _refine_fine()     #   shave the coarse winner with -ot on the boundary layer
+  render_report() → REPORT.md
+```
+
+### 13.4 Module map (`src/ctx_sweep/moe/`)
+
+| File | Responsibility |
+|---|---|
+| `config.py` | `MoeSettings` (pydantic-settings, env prefix `CTX_SWEEP_MOE_`). Comma-string validators for `contexts`/`models`. |
+| `gguf.py` | Dependency-free GGUF header parser → `GgufInfo(n_layers, n_experts, architecture)`; reads only the first ~1 MiB. Returns `None` (→ fall back to `--layers`) on any problem. |
+| `prompt.py` | `synthetic_prompt(n_tokens, seed)` — deterministic, non-repetitive; `prompt_tokens_for_context`. |
+| `offload.py` | `coarse_args(k)` and `fine_args(base, boundary_layer, groups)` / `fine_ladder`. |
+| `llama_client.py` | `LlamaClient` (`/health`, `/completion`) → `Timings` / `Completion` (incl. spec-decode accept rate). |
+| `monitor.py` | `ResourceMonitor` (daemon thread: peak VRAM via `query_gpu`, RAM floor via `/proc/meminfo`, sets `aborted`); `idle_vram_baseline`. Both readers are injectable seams. |
+| `llama_server.py` | `LlamaServer` process lifecycle + `build_argv`/`model_args`, `had_cuda_oom`, `buffer_size_lines`, `wait_vram_release`, signal-safe process registry. |
+| `env_probe.py` | `collect_environment` (§6.2-B block), `preflight` (`--n-cpu-moe` support), `resolve_layers`. |
+| `probe.py` | `run_config` = run one config `repeats` times, apply the success criteria, aggregate median/min/max → `ConfigResult`. `Offload` descriptor. Factories (server/client/monitor) are the test seams. |
+| `sweep.py` | `sweep_model` = the 2-D frontier + seeding + monotonicity check + `--fine` + persistence. |
+| `store.py` | `MoeRun` dataclass, `MoeStore` (new `moe_runs` table, additive `_migrate`, `has_config` for resume). |
+| `jsonl.py` | `append_run` / `read_runs` (incremental JSONL). |
+| `report.py` | `render_report` → Markdown REPORT.md (4 sections, 3 command lines, Swiss numbers). |
+| `__main__.py` | Flat CLI (spec §7) + `--fine`/`--dry-run`/`--resume`/`--force`/`--report-only`; settings bridge; stderr/stdout discipline. |
+
+### 13.5 The `moe_runs` table
+
+One row **per probed configuration** (success *or* failure), so `--resume` can skip finished work
+and the report can show the frontier. **Coexists with `runs`** (`CREATE TABLE IF NOT EXISTS
+moe_runs`); the Ollama table is never read or written by this tool.
+
+Primary key: **`(model, context, n_cpu_moe, fine, cache_type_k, cache_type_v)`** — the identity of a
+config under fixed KV settings; makes upsert/resume idempotent. Notable columns: `success` +
+`failure_reason`, `prompt_tps`/`gen_tps`/`gen_tps_min`/`gen_tps_max`, `ttft_ms`, `load_time_s`,
+`vram_peak_mb`/`vram_free_mb`, `ram_peak_mb`/`ram_min_avail_mb`, `spec_accept_rate`, `ot_spec`
+(the `-ot` string for fine rows, so the report can reconstruct the command), plus the fixed params
+and environment (`ngl`, `threads`, `ubatch`, `flash_attention`, `parallel`, `spec_type`,
+`idle_vram_mb`, `llama_version`, `gpu_name`, `driver_version`, `cuda_version`). Additive migration
+via `MoeStore._migrate` (`store._ADDED_COLUMNS`), same idiom as `ctx_sweep.store`.
+
+### 13.6 The core algorithm (`sweep_model` / `_search_min_offload`)
+
+Outer loop over `sorted(contexts)`. Inner `_search_min_offload(context, low, high)` binary-searches
+the **smallest** `k` in `[low, high]` whose probe succeeds: probe `high` first (most offloaded, most
+likely to fit) — if even that fails, the context yields no config (`n_cpu_moe = None`) and, since
+larger contexts can only need *more* offload, the outer loop **breaks**. Otherwise converge on the
+minimum. **Seeding:** `low` starts at the previous context's winner (the boundary only moves up with
+context), cutting probe count. `_check_monotonicity` warns if a lower `k` succeeded while a higher
+`k` failed (assumption violation). `--fine` then walks `fine_ladder` on the boundary layer
+(`coarse_k - 1`), taking the first tensor-group subset that fits. Every probe goes through
+`_probe_or_cached`, which reuses a stored row when `--resume` (unless `--force`) and otherwise calls
+`run_config`, upserts the `MoeRun`, and appends to JSONL.
+
+### 13.7 Process lifecycle & safety (`llama_server.py`)
+
+Mirrors `server._spawn_server` but adds: per-run stdout/stderr to a **log file** (retained on
+failure); a module-level **signal-safe registry** of live `Popen`s with SIGINT/SIGTERM handlers that
+kill them all before exit; **refusal to start** if another `llama-server` is already listening
+(unless `allow_existing_server`); `wait_vram_release` polling VRAM back to the idle baseline ±tol
+before the next run; and `had_cuda_oom` / `buffer_size_lines` parsing the captured log to detect OOM
+and confirm the offload landed where intended (a silent fallback to a different split is a real
+failure mode). `build_argv` is a pure function (unit-tested); `model_args` picks `-m <path>` for a
+local file vs `-hf <repo:quant>` for an HF spec.
+
+### 13.8 Tests (`tests/moe/`, GPU-free)
+
+Fakes live in **`tests/moe/fakes.py`** (imported directly — a distinct name avoids the double-
+`conftest` collision under pytest's prepend import mode): `FakeServer` (scriptable healthy/OOM/report),
+`FakeClient` (fixed `Timings` or raises), `FakeMonitor` (forceable `aborted`), `make_timings`.
+Fixtures in `tests/moe/conftest.py`. Coverage: prompt determinism + offload args; GGUF parsing
+(a byte-level fixture builder); `moe_runs` coexisting with `runs` + resume + idempotent upsert;
+probe success criteria (OOM / RAM-floor / load-failure / request-error / warm-up discard); the
+frontier (min-offload search, seeding, dense collapse, no-fit break, persistence, resume,
+monotonicity); server argv/OOM/buffer/VRAM-release; report sections/commands/Swiss numbers; CLI
+dry-run/report-only/missing-model. Real GPU-box validation (spec §9: unattended sweep, Ctrl-C leaves
+no orphans, ±5% reproducibility) still needs the Linux/CUDA machine.
+
+### 13.9 Gotchas for the next agent
+
+- **Don't collapse the `moe_runs` PK or reuse the `runs` table.** The two tools' results are distinct
+  and the MoE key includes `context`, `n_cpu_moe`, `fine`, and both KV types.
+- **Keep the inner search's inverted monotonicity straight:** minimum passing offload, not maximum.
+- **`/proc/meminfo` and a CUDA `llama.cpp` are Linux/GPU-box only** — everything is faked in tests;
+  real validation is on the box, like `ctx-sweep`.
+- **Fixed params are recorded per row for a reason** — the report reconstructs command lines from
+  them. Don't drop columns the report reads.
+- **`--parallel 1` is mandatory**; treat any change as invalidating the context axis.
