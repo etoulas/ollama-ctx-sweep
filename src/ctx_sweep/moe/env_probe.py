@@ -2,8 +2,8 @@
 
 Results without an environment block are not reproducible, so we capture the GPU/driver/CUDA
 versions, the llama.cpp version, the model file + quant, all fixed parameters, and the idle VRAM
-baseline. The preflight verifies the installed llama.cpp build actually supports ``--n-cpu-moe``
-before a (multi-hour) sweep starts, failing fast with the ``-ot`` fallback hint.
+baseline. The preflight fails fast only when a required executable (``llama-server``, and
+``llama-fit-params`` unless ``--no-fit-params``) is missing from ``PATH``.
 """
 
 from __future__ import annotations
@@ -48,19 +48,33 @@ def _run(cmd: list[str]) -> str:
         return ""
 
 
+def _capture(cmd: list[str]) -> str:
+    """Run ``cmd`` and return stdout+stderr, tolerating a non-zero exit.
+
+    Used for ``--help``/``--version`` probes: llama.cpp prints help to stderr and some builds exit
+    non-zero on ``--help``, so ``check=True``/stdout-only (``_run``) would drop the output entirely.
+    """
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    except (subprocess.SubprocessError, OSError):
+        return ""
+    return (proc.stdout or "") + (proc.stderr or "")
+
+
 def _query_smi(field_name: str, runner: Runner) -> str | None:
     out = runner(["nvidia-smi", f"--query-gpu={field_name}", "--format=csv,noheader,nounits"])
     return out.splitlines()[0].strip() if out else None
 
 
-def llama_server_version(settings: MoeSettings, runner: Runner = _run) -> str | None:
-    """Best-effort llama.cpp version/commit from ``llama-server --version``."""
+def llama_server_version(settings: MoeSettings, runner: Runner = _capture) -> str | None:
+    """Best-effort llama.cpp version/commit from ``llama-server --version`` (often on stderr)."""
     out = runner([settings.llama_server_bin, "--version"])
     if not out:
         return None
-    # llama.cpp prints e.g. "version: 4589 (a1b2c3d)" on stderr/stdout across versions.
+    # llama.cpp prints e.g. "version: 4589 (a1b2c3d)". Only accept a match — don't fall back to the
+    # first line, which could be a shared-library / usage error.
     m = re.search(r"version:?\s*(\S+(?:\s*\([0-9a-f]+\))?)", out)
-    return m.group(1) if m else out.splitlines()[0].strip()
+    return m.group(1) if m else None
 
 
 def fixed_params(settings: MoeSettings) -> dict[str, object]:
@@ -90,7 +104,7 @@ def collect_environment(
         gpu_total_mb=gpu.total_mb if gpu else None,
         driver_version=_query_smi("driver_version", runner),
         cuda_version=_cuda_version(runner),
-        llama_version=llama_server_version(settings, runner),
+        llama_version=llama_server_version(settings),  # uses _capture (help/version on stderr)
         idle_vram_mb=idle_vram_baseline(gpu_query),
         fixed_params=fixed_params(settings),
     )
@@ -111,16 +125,17 @@ class Preflight:
     detail: str
 
 
-def preflight(settings: MoeSettings, runner: Runner = _run) -> Preflight:
-    """Fail fast if the tools the sweep needs are missing — beats a multi-hour dead end (§8)."""
+def preflight(settings: MoeSettings) -> Preflight:
+    """Fail fast only if a required executable is missing — beats a multi-hour dead end (§8).
+
+    We deliberately do NOT probe ``llama-server --help`` for ``--n-cpu-moe``: help output is
+    unreliable across builds (on stderr, truncated, non-zero exit — and on some installs the binary
+    can't even load its shared libs for ``--help`` yet runs fine normally). ``--n-cpu-moe`` is only
+    used for retry escalation anyway; if a build truly lacks it, that escalation run fails with a
+    clear, recorded reason rather than being blocked here.
+    """
     if shutil.which(settings.llama_server_bin) is None:
         return Preflight(False, f"{settings.llama_server_bin!r} not found on PATH.")
-    help_text = runner([settings.llama_server_bin, "--help"])
-    if "--n-cpu-moe" not in help_text:
-        return Preflight(
-            False,
-            "This llama.cpp build lacks --n-cpu-moe (needed for offload escalation). Update it.",
-        )
     if settings.use_fit_params and shutil.which(settings.llama_fit_bin) is None:
         return Preflight(
             False,
@@ -129,8 +144,8 @@ def preflight(settings: MoeSettings, runner: Runner = _run) -> Preflight:
         )
     return Preflight(
         True,
-        "llama-server supports --n-cpu-moe"
-        + ("; llama-fit-params found." if settings.use_fit_params else " (fit-params disabled)."),
+        f"Preflight OK ({settings.llama_server_bin} found"
+        + ("; llama-fit-params found)." if settings.use_fit_params else "; fit-params disabled)."),
     )
 
 
