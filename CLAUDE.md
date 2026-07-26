@@ -4,12 +4,20 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-`ctx-sweep`: a CLI that finds, per Ollama model, the largest context window (`num_ctx`) that still
-fits **entirely in VRAM** on a 16 GB RTX 4060 Ti, keeping a configurable reserve free. Results go
-to SQLite; a report ranks models and recommends one.
+Two sibling CLIs sharing one `results.db` (distinct tables), for sizing local LLM context on a
+16 GB RTX 4060 Ti:
 
-**Read `ARCHITECTURE.md` before non-trivial work** — it has the data structures, SQLite schema,
-the binary-search algorithm, and the load-bearing domain facts. This file is just the fast start.
+- **`ctx-sweep`** (Ollama, `src/ctx_sweep/`): per model, the largest `num_ctx` that fits **entirely
+  in VRAM**, keeping a configurable reserve free. Results → SQLite `runs` table; a report ranks
+  models.
+- **`moe-sweep`** (llama.cpp, `src/ctx_sweep/moe/`): for **Mixture-of-Experts** GGUF models, the
+  context **frontier** — per context, `llama-fit-params` computes `-ngl`/`-ot`, a real benchmark
+  verifies the fit (escalating `--n-cpu-moe` on OOM). Results → new SQLite `moe_runs` table (never
+  touches `runs`) + `results.jsonl` + `REPORT.md`.
+
+**Read `ARCHITECTURE.md` before non-trivial work** — data structures, both SQLite schemas, the
+binary-search algorithms, and the load-bearing domain facts. `ctx-sweep` is §1–12b; `moe-sweep` is
+§13. Spec for the MoE tool: `SPEC-llamacpp-moe-sweep.md`. This file is just the fast start.
 
 ## Commands (uv-managed)
 
@@ -28,20 +36,28 @@ uv run ctx-sweep run --only <model> --reserve-gb 4
 uv run ctx-sweep report --csv results.csv --threshold 8192
 uv run ctx-sweep modelfile <model> --reserve-gb 1   # emit Modelfile for that stored row
 uv run ctx-sweep push-webui --reserve-gb 1 [--apply] # write num_ctx into Open WebUI (needs env creds)
+
+# moe-sweep (GPU box: needs CUDA llama.cpp with llama-server + llama-fit-params on PATH)
+uv run moe-sweep --model <path-or-hf:quant> [--contexts 16384,32768] [--no-fit-params]
+uv run moe-sweep --model <spec> --dry-run           # print the plan, start nothing
+uv run moe-sweep --report-only                      # regenerate REPORT.md from moe_runs
+uv run pytest tests/moe                              # the moe-sweep GPU-free suite
 ```
 
-CLI flags go **after** the subcommand (argparse parent-parser quirk): `ctx-sweep list-models -v --host …`.
+`ctx-sweep` flags go **after** the subcommand (argparse parent-parser quirk):
+`ctx-sweep list-models -v --host …`. `moe-sweep` is a flat CLI — flags in any order.
 
 ## Dev-vs-run environment split (important)
 
 Development happens on a **Mac with no NVIDIA GPU and no systemd**; the actual sweep runs on a
 separate **Linux GPU box**. So:
 
-- The whole test suite is GPU-free — it drives a `FakeClient` (`tests/conftest.py`), never a real
-  server. Keep it that way; new sweep logic should be testable without a GPU.
-- Anything touching `nvidia-smi` (`nvidia.py`) or spawning `ollama serve` (`server.py`) can only be
-  smoke-tested locally by simulating; real validation is on the box. `query_gpu()` returns `None`
-  when nvidia-smi is absent, and the sweep degrades to Ollama's GPU/CPU split alone.
+- The whole test suite is GPU-free — `ctx-sweep` drives a `FakeClient` (`tests/conftest.py`), and
+  `moe-sweep` fakes the `llama-server` process, HTTP client and monitor (`tests/moe/fakes.py`),
+  never a real server. Keep it that way; new sweep logic should be testable without a GPU.
+- Anything touching `nvidia-smi` (`nvidia.py`), `ollama serve` (`server.py`), `llama-server`
+  (`moe/llama_server.py`) or `/proc/meminfo` (`moe/monitor.py`) can only be smoke-tested by
+  simulating; real validation is on the box. `query_gpu()` returns `None` when nvidia-smi is absent.
 
 ## Non-obvious architecture facts
 
@@ -75,6 +91,35 @@ separate **Linux GPU box**. So:
   its arch max. New DB columns land on old DBs via `Store._migrate` (`_ADDED_COLUMNS`).
 - **Output discipline:** logging → stderr, program data (tables, CSV notice) → stdout, so results
   pipe cleanly. Ollama durations are **nanoseconds** (divide by 1e9).
+
+## Non-obvious facts — `moe-sweep` (`src/ctx_sweep/moe/`)
+
+- **`-ngl`/`-ot` come from `llama-fit-params`, per context — NOT fixed.** `_resolve_layout` in
+  `moe/sweep.py` runs `llama-fit-params -c <ctx>` (`moe/llama_fit.py` parses `-ngl N -ot <spec>`).
+  `build_argv` deliberately does **not** inject `-ngl`; it's in the offload args, and recorded per
+  `moe_runs` row. `--no-fit-params` falls back to `settings.ngl`.
+- **On OOM/RAM-floor the sweep escalates** — `_run_context` adds coarse `--n-cpu-moe` on top of the
+  fit-params layout along a ladder (`fit_retry_step`, up to the layer count), seeded across contexts.
+  Rung 0 (no escalation) is the normal case: usually one run per context.
+- **"Success" requires a real benchmark, not just a load.** CUDA OOMs on the first forward pass, so a
+  probe loads *and* runs an ~80%-context deterministic prompt *and* generates. Success = healthy in
+  time **and** completed **and** no CUDA-OOM in the log **and** host `MemAvailable` never below
+  `--ram-floor-mb` (a `/proc/meminfo` monitor thread pre-empts the OOM killer). See `moe/probe.py`.
+- **Timings are parsed from `llama-server`'s `/completion` `timings` JSON**, not scraped from stderr.
+- **New `moe_runs` table, keyed `(model, context, n_cpu_moe, fine, cache_type_k, cache_type_v)`** —
+  `n_cpu_moe` is the *escalation* amount (0 = fit-params as-is), `fine` is always 0. One row per
+  probed config (success *or* failure), driving `--resume`. **Coexists with `runs`**
+  (`CREATE TABLE IF NOT EXISTS`) and never touches it. Additive `_migrate`, same idiom as `store.py`.
+- **The genuinely-fixed params are held constant and recorded** (`-fa on -t 4 --parallel 1
+  --cache-type-k/v q8_0 -ub 256`); the report reconstructs command lines from `ngl`/`ot_spec` +
+  these. `--parallel 1` is mandatory — >1 multiplies KV allocation and invalidates the context axis.
+- **Dense models / unknown layer count have no escalation** (GGUF `expert_count` 0 ⇒ fit-params
+  layout run once). `moe/gguf.py` reads `block_count`/`expert_count`; falls back to `--layers`.
+- **Ctrl-C safety:** `moe/llama_server.py` keeps a signal-safe registry of live `Popen`s; SIGINT/
+  SIGTERM kill the child before exit, and each run waits for VRAM to return to the idle baseline
+  before the next. It also refuses to start if another `llama-server` is already listening.
+- **Preflight** requires `llama-server` (with `--n-cpu-moe`) and, unless `--no-fit-params`,
+  `llama-fit-params` on PATH — fails fast otherwise.
 
 ## Preferences in effect
 
