@@ -9,7 +9,9 @@ from ctx_sweep.moe.report import render_report
 from ctx_sweep.moe.store import MoeRun, MoeStore
 
 
-def _row(context: int, k: int, gen: float, *, success: bool = True) -> MoeRun:
+def _row(
+    context: int, k: int, gen: float, *, ngl: int, ot_spec: str | None = None, success: bool = True
+) -> MoeRun:
     return MoeRun(
         model="gemma-4-26B-A4B:Q4",
         context=context,
@@ -22,7 +24,8 @@ def _row(context: int, k: int, gen: float, *, success: bool = True) -> MoeRun:
         prompt_tps=400.0,
         vram_peak_mb=15000,
         vram_free_mb=800,
-        ngl=99,
+        ngl=ngl,
+        ot_spec=ot_spec,
         threads=4,
         parallel=1,
         ubatch=256,
@@ -34,9 +37,9 @@ def _row(context: int, k: int, gen: float, *, success: bool = True) -> MoeRun:
 
 def _rows(tmp_path: Path) -> list:
     with MoeStore(tmp_path / "r.db") as store:
-        store.upsert(_row(16384, 2, 47.0))
-        store.upsert(_row(131072, 20, 12.0))
-        store.upsert(_row(65536, 8, 33.0))
+        store.upsert(_row(16384, 0, 47.0, ngl=99))
+        store.upsert(_row(131072, 4, 12.0, ngl=36, ot_spec=r"-ot blk\.(3[0-9])\.ffn_.*_exps=CPU"))
+        store.upsert(_row(65536, 0, 33.0, ngl=48))
         return store.all_results()
 
 
@@ -56,6 +59,14 @@ def test_report_has_three_named_commands(tmp_path: Path) -> None:
     assert text.count("```bash") == 3
     assert "llama-server" in text
     assert "--top-k 64" in text  # inference sampling, not the temp-0 measurement path
+
+
+def test_command_lines_carry_per_context_ngl_and_ot(tmp_path: Path) -> None:
+    text = render_report(_rows(tmp_path), MoeSettings())
+    # The Max-context row (131 072) used -ngl 36 with an -ot override; both must be reconstructed.
+    assert "-ngl 36" in text
+    assert r"-ot blk\.(3[0-9])\.ffn_.*_exps=CPU" in text
+    assert "--n-cpu-moe 4" in text
 
 
 def test_report_uses_swiss_grouping(tmp_path: Path) -> None:

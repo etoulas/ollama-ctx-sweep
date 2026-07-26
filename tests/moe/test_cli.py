@@ -24,7 +24,8 @@ def test_dry_run_prints_plan_and_starts_nothing(capsys, tmp_path: Path) -> None:
     assert code == 0
     assert "dry run" in out
     assert "16384" in out and "32768" in out
-    assert "binary-search --n-cpu-moe in [0, 30]" in out
+    assert "llama-fit-params computes -ngl/-ot" in out
+    assert "-ngl 99" not in out  # -ngl is no longer a fixed sweep-wide param
 
 
 def test_missing_model_errors(tmp_path: Path) -> None:

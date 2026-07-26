@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ctx_sweep.moe.offload import coarse_args, fine_args, fine_ladder
+from ctx_sweep.moe.offload import coarse_args, ngl_args, ot_args
 from ctx_sweep.moe.prompt import prompt_tokens_for_context, synthetic_prompt
 
 
@@ -30,14 +30,16 @@ def test_coarse_args_zero_is_empty() -> None:
     assert coarse_args(3) == ["--n-cpu-moe", "3"]
 
 
-def test_fine_args_emit_ot_regexes_for_boundary_layer() -> None:
-    args = fine_args(4, boundary_layer=4, groups=("ffn_up_exps", "ffn_gate_exps"))
-    assert args[:2] == ["--n-cpu-moe", "4"]
-    assert args.count("-ot") == 2
-    assert r"blk\.4\.ffn_up_exps\.weight=CPU" in args
-    assert r"blk\.4\.ffn_gate_exps\.weight=CPU" in args
+def test_ngl_args() -> None:
+    assert ngl_args(40) == ["-ngl", "40"]
+    assert ngl_args(None) == []
 
 
-def test_fine_ladder_is_lightest_first() -> None:
-    ladder = fine_ladder(4)
-    assert [len(g) for g in ladder] == [1, 2, 3]
+def test_ot_args_expand_each_spec() -> None:
+    assert ot_args([]) == []
+    assert ot_args([r"blk\.30\.ffn=CPU", r"blk\.31\.ffn=CPU"]) == [
+        "-ot",
+        r"blk\.30\.ffn=CPU",
+        "-ot",
+        r"blk\.31\.ffn=CPU",
+    ]

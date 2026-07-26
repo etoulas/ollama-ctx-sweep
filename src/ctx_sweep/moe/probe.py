@@ -30,11 +30,16 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class Offload:
-    """A concrete expert-offload configuration and the args that realise it."""
+    """A concrete offload configuration and the args that realise it.
+
+    ``ngl``/``ot_spec`` come from llama-fit-params; ``n_cpu_moe`` is the extra whole-layer expert
+    offload the retry ladder stacks on top (0 = the fit-params recommendation as-is).
+    """
 
     n_cpu_moe: int
     args: list[str]
-    fine: bool = False
+    ngl: int | None = None
+    fine: bool = False  # retained for the moe_runs PK; always False in fit-params mode
     ot_spec: str | None = None
 
 

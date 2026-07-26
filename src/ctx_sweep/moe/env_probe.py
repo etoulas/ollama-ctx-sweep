@@ -64,9 +64,12 @@ def llama_server_version(settings: MoeSettings, runner: Runner = _run) -> str | 
 
 
 def fixed_params(settings: MoeSettings) -> dict[str, object]:
-    """The §4.5 fixed parameters recorded verbatim in the report."""
+    """The §4.5 fixed parameters recorded verbatim in the report.
+
+    ``-ngl`` is deliberately absent: it is computed per context by llama-fit-params, so it lives in
+    each ``moe_runs`` row, not the sweep-wide fixed block.
+    """
     return {
-        "ngl": settings.ngl,
         "flash_attention": settings.flash_attention,
         "threads": settings.threads,
         "parallel": settings.parallel,
@@ -104,21 +107,30 @@ def _cuda_version(runner: Runner) -> str | None:
 class Preflight:
     """Outcome of the pre-sweep capability check."""
 
-    n_cpu_moe_supported: bool
+    ok: bool
     detail: str
 
 
 def preflight(settings: MoeSettings, runner: Runner = _run) -> Preflight:
-    """Verify the build supports ``--n-cpu-moe`` (§8). Failing fast beats a multi-hour dead end."""
+    """Fail fast if the tools the sweep needs are missing — beats a multi-hour dead end (§8)."""
     if shutil.which(settings.llama_server_bin) is None:
         return Preflight(False, f"{settings.llama_server_bin!r} not found on PATH.")
     help_text = runner([settings.llama_server_bin, "--help"])
-    if "--n-cpu-moe" in help_text:
-        return Preflight(True, "llama-server supports --n-cpu-moe.")
+    if "--n-cpu-moe" not in help_text:
+        return Preflight(
+            False,
+            "This llama.cpp build lacks --n-cpu-moe (needed for offload escalation). Update it.",
+        )
+    if settings.use_fit_params and shutil.which(settings.llama_fit_bin) is None:
+        return Preflight(
+            False,
+            f"{settings.llama_fit_bin!r} not found on PATH — it computes -ngl/-ot per context. "
+            "Install it, or pass --no-fit-params to use the -ngl fallback + escalation.",
+        )
     return Preflight(
-        False,
-        "This llama.cpp build lacks --n-cpu-moe. Update llama.cpp, or fall back to per-tensor "
-        "offload with -ot regexes (see --fine / the SPEC §4.6).",
+        True,
+        "llama-server supports --n-cpu-moe"
+        + ("; llama-fit-params found." if settings.use_fit_params else " (fit-params disabled)."),
     )
 
 

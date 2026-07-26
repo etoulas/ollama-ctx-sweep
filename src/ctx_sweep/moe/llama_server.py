@@ -60,7 +60,7 @@ def build_argv(
     parsed = urlparse(settings.llama_host)
     argv = [settings.llama_server_bin, *model_args(model_spec)]
     argv += ["-c", str(context)]
-    argv += ["-ngl", str(settings.ngl)]
+    # -ngl is NOT added here — offload_args carries it (from llama-fit-params or the fallback).
     argv += ["-t", str(settings.threads)]
     argv += ["--parallel", str(settings.parallel)]
     argv += ["--cache-type-k", settings.cache_type_k, "--cache-type-v", settings.cache_type_v]

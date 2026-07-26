@@ -22,14 +22,22 @@ def test_model_args_path_vs_hf(tmp_path) -> None:
 
 def test_build_argv_carries_fixed_params_and_offload() -> None:
     settings = MoeSettings(llama_host="http://127.0.0.1:8080")
-    argv = build_argv(settings, "m.gguf", 32768, ["--n-cpu-moe", "6"])
+    # -ngl comes from offload_args (llama-fit-params), not from build_argv itself.
+    argv = build_argv(settings, "m.gguf", 32768, ["-ngl", "40", "--n-cpu-moe", "6"])
     assert argv[0] == "llama-server"
     assert "-c" in argv and argv[argv.index("-c") + 1] == "32768"
     assert argv[argv.index("--parallel") + 1] == "1"  # never multiply KV
+    assert argv[argv.index("-ngl") + 1] == "40"
     assert "--n-cpu-moe" in argv and argv[argv.index("--n-cpu-moe") + 1] == "6"
     assert argv[argv.index("--cache-type-k") + 1] == "q8_0"
     assert "-fa" in argv
     assert argv[argv.index("--port") + 1] == "8080"
+
+
+def test_build_argv_does_not_inject_ngl_itself() -> None:
+    # Without -ngl in offload_args, build_argv must not add one (the fallback lives in the sweep).
+    argv = build_argv(MoeSettings(), "m.gguf", 16384, [])
+    assert "-ngl" not in argv
 
 
 def test_build_argv_includes_spec_type_when_set() -> None:

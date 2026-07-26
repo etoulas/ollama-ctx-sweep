@@ -58,15 +58,16 @@ def _frontier(rows: list[sqlite3.Row]) -> dict[int, sqlite3.Row]:
 
 def _frontier_table(frontier: dict[int, sqlite3.Row]) -> str:
     header = (
-        "| Context | min `--n-cpu-moe` | VRAM used | VRAM free | Prompt t/s | Gen t/s |\n"
-        "|---:|---:|---:|---:|---:|---:|"
+        "| Context | `-ngl` | `-ot` | extra `--n-cpu-moe` | VRAM used | VRAM free | Prompt t/s "
+        "| Gen t/s |\n|---:|---:|:--|---:|---:|---:|---:|---:|"
     )
     lines = [header]
     for ctx in sorted(frontier):
         r = frontier[ctx]
-        offload = f"{r['n_cpu_moe']}" + (" +fine" if r["fine"] else "")
+        ot = "yes" if r["ot_spec"] else "—"
         lines.append(
-            f"| {_swiss(ctx)} | {offload} | {_mib(r['vram_peak_mb'])} | {_mib(r['vram_free_mb'])} "
+            f"| {_swiss(ctx)} | {r['ngl'] if r['ngl'] is not None else '—'} | {ot} "
+            f"| {r['n_cpu_moe']} | {_mib(r['vram_peak_mb'])} | {_mib(r['vram_free_mb'])} "
             f"| {_num(r['prompt_tps'])} | {_num(r['gen_tps'])} |"
         )
     return "\n".join(lines)
@@ -97,7 +98,6 @@ def _environment_block(rows: list[sqlite3.Row], env: Environment | None) -> str:
         + ", ".join(
             f"{k}={v}"
             for k, v in {
-                "ngl": sample["ngl"],
                 "-fa": "on" if sample["flash_attention"] else "off",
                 "-t": sample["threads"],
                 "--parallel": sample["parallel"],
@@ -107,6 +107,7 @@ def _environment_block(rows: list[sqlite3.Row], env: Environment | None) -> str:
                 "spec-type": sample["spec_type"] or "-",
             }.items()
         ),
+        "  (`-ngl`/`-ot` come from `llama-fit-params` per context — see the frontier table.)",
         "",
     ]
     return "\n".join(lines)
@@ -178,12 +179,13 @@ def _model_flag(spec: str) -> list[str]:
 
 
 def _offload_flags(row: sqlite3.Row) -> list[str]:
-    if row["fine"] and row["ot_spec"]:
-        base = ["--n-cpu-moe", str(row["n_cpu_moe"])] if row["n_cpu_moe"] else []
-        return base + row["ot_spec"].split()
+    """Reconstruct ``-ot …`` (fit-params) + any ``--n-cpu-moe`` escalation for this row."""
+    flags: list[str] = []
+    if row["ot_spec"]:
+        flags += row["ot_spec"].split()  # already "-ot <regex> -ot <regex>"
     if row["n_cpu_moe"]:
-        return ["--n-cpu-moe", str(row["n_cpu_moe"])]
-    return []
+        flags += ["--n-cpu-moe", str(row["n_cpu_moe"])]
+    return flags
 
 
 # --- D. Warnings ---------------------------------------------------------------------------------

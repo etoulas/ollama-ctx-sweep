@@ -64,12 +64,23 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--db", help="SQLite DB path (new moe_runs table; default results.db).")
     p.add_argument("--host", help="llama-server base URL (default http://127.0.0.1:8080).")
     p.add_argument("--llama-bin", dest="llama_bin", help="llama-server executable name/path.")
+    p.add_argument("--llama-fit-bin", dest="llama_fit_bin", help="llama-fit-params executable.")
+    p.add_argument(
+        "--no-fit-params",
+        action="store_true",
+        help="Don't call llama-fit-params; use the -ngl fallback + --n-cpu-moe escalation.",
+    )
+    p.add_argument(
+        "--fit-retry-step",
+        type=int,
+        dest="fit_retry_step",
+        help="On OOM/RAM-floor, offload this many more expert layers and retry (default 4).",
+    )
     p.add_argument(
         "--allow-existing-server",
         action="store_true",
         help="Start even if a llama-server is already listening (default: refuse).",
     )
-    p.add_argument("--fine", action="store_true", help="Refine coarse winners with -ot (§4.6).")
     p.add_argument("--resume", action="store_true", help="Skip configs already in the DB.")
     p.add_argument("--force", action="store_true", help="Re-run configs even if already stored.")
     p.add_argument(
@@ -98,6 +109,8 @@ _FIELD_MAP = [
     ("db", "db_path"),
     ("host", "llama_host"),
     ("llama_bin", "llama_server_bin"),
+    ("llama_fit_bin", "llama_fit_bin"),
+    ("fit_retry_step", "fit_retry_step"),
 ]
 
 
@@ -114,6 +127,8 @@ def _settings_from_args(args: argparse.Namespace) -> MoeSettings:
         overrides["cache_type_v"] = args.cache_type
     if getattr(args, "allow_existing_server", False):
         overrides["allow_existing_server"] = True
+    if getattr(args, "no_fit_params", False):
+        overrides["use_fit_params"] = False
     return MoeSettings(**overrides)
 
 
@@ -131,7 +146,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.dry_run:
             print(_plan(settings))
             return 0
-        return _cmd_sweep(settings, resume=args.resume, force=args.force, fine=args.fine)
+        return _cmd_sweep(settings, resume=args.resume, force=args.force)
     except RuntimeError as exc:
         logger.error("%s", exc)
         return 1
@@ -147,9 +162,9 @@ def _cmd_report_only(settings: MoeSettings) -> int:
     return 0
 
 
-def _cmd_sweep(settings: MoeSettings, *, resume: bool, force: bool, fine: bool) -> int:
+def _cmd_sweep(settings: MoeSettings, *, resume: bool, force: bool) -> int:
     check = preflight(settings)
-    if not check.n_cpu_moe_supported:
+    if not check.ok:
         logger.error("%s", check.detail)
         return 1
     logger.info("%s", check.detail)
@@ -173,7 +188,6 @@ def _cmd_sweep(settings: MoeSettings, *, resume: bool, force: bool, fine: bool) 
                 jsonl_path=jsonl_path,
                 resume=resume,
                 force=force,
-                fine=fine,
                 log=logger.info,
             )
             _log_outcomes(model, outcomes)
@@ -192,10 +206,10 @@ def _plan(settings: MoeSettings) -> str:
         "",
         f"  models:      {', '.join(settings.models)}",
         f"  contexts:    {', '.join(str(c) for c in sorted(settings.contexts))}",
-        f"  offload:     binary-search --n-cpu-moe in [0, {settings.layers or 'n_layers'}]/context",
+        f"  offload:     {_offload_plan(settings)}",
         f"  repeats:     {settings.repeats} (warm-up discarded when >= 3)",
         f"  prompt fill: {settings.prompt_fill:g} of context, n_predict={settings.n_predict}",
-        f"  fixed:       -ngl {settings.ngl} -fa {'on' if settings.flash_attention else 'off'} "
+        f"  fixed:       -fa {'on' if settings.flash_attention else 'off'} "
         f"-t {settings.threads} --parallel {settings.parallel} "
         f"--cache-type-k {settings.cache_type_k} --cache-type-v {settings.cache_type_v} "
         f"-ub {settings.ubatch}"
@@ -207,6 +221,19 @@ def _plan(settings: MoeSettings) -> str:
         f"{settings.output_dir / 'results.jsonl'}, {settings.output_dir / 'REPORT.md'}",
     ]
     return "\n".join(lines)
+
+
+def _offload_plan(settings: MoeSettings) -> str:
+    ceiling = settings.layers or "n_layers"
+    if settings.use_fit_params:
+        return (
+            f"{settings.llama_fit_bin} computes -ngl/-ot per context; on OOM/RAM-floor escalate "
+            f"--n-cpu-moe by {settings.fit_retry_step} up to {ceiling}"
+        )
+    return (
+        f"fit-params disabled — fallback -ngl {settings.ngl}, escalate --n-cpu-moe by "
+        f"{settings.fit_retry_step} up to {ceiling}"
+    )
 
 
 def _log_env(env: Environment) -> None:

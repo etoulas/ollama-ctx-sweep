@@ -1,10 +1,11 @@
-"""The two-dimensional frontier sweep: context size × minimum expert offload.
+"""The context frontier: for each context, llama-fit-params picks the offload, we verify it.
 
-Outer loop over context sizes; for each, a **binary search over ``--n-cpu-moe`` in ``[0, n_layers]``
-for the *minimum* offload that runs stably**. Success is monotone *increasing* in offload (more
-experts on the CPU ⇒ more likely to fit) — the inverse of the Ollama tool, where more context is
-*less* likely to fit. Each context's search is seeded from the previous (smaller) context's winner,
-since the boundary moves monotonically upward with context.
+Outer loop over context sizes. For each, ``llama-fit-params`` computes the ``-ngl``/``-ot`` layout,
+we run a real benchmark to measure throughput **and confirm it actually fits** (no CUDA OOM, host
+RAM above the floor). If the recommendation over-commits, we escalate: add coarse ``--n-cpu-moe``
+(whole-layer expert offload) on top and retry along a ladder until it fits or the layer count is
+exhausted. Each context's ladder is seeded from the previous context's winning escalation, since a
+larger context can only need equal-or-more offload.
 
 Every probe (success or failure) is written incrementally to the ``moe_runs`` table and to
 ``results.jsonl`` so an interrupted sweep resumes without re-running finished configurations.
@@ -20,7 +21,8 @@ from pathlib import Path
 from .config import MoeSettings
 from .env_probe import Environment
 from .jsonl import append_run
-from .offload import coarse_args, fine_args, fine_ladder
+from .llama_fit import FitParams, fit_params
+from .offload import coarse_args, ngl_args, ot_args
 from .probe import ConfigResult, Offload, run_config
 from .store import MoeRun, MoeStore
 
@@ -29,6 +31,7 @@ logger = logging.getLogger(__name__)
 Logger = Callable[[str], None]
 
 RunConfigFn = Callable[..., ConfigResult]
+FitParamsFn = Callable[..., "FitParams | None"]
 
 
 @dataclass
@@ -36,14 +39,25 @@ class ContextOutcome:
     """The winning configuration for one context size."""
 
     context: int
-    n_cpu_moe: int | None  # None ⇒ nothing fit, even all-experts-on-CPU
+    n_cpu_moe: int | None  # extra --n-cpu-moe escalation; None ⇒ nothing fit even fully offloaded
     result: ConfigResult
-    fine: Offload | None = None
-    fine_result: ConfigResult | None = None
+    ngl: int | None = None
 
 
-def coarse_offload(k: int) -> Offload:
-    return Offload(n_cpu_moe=k, args=coarse_args(k))
+def _build_offload(ngl: int | None, ot: list[str], extra_ncpumoe: int) -> Offload:
+    """A fit-params layout (``-ngl``/``-ot``) plus ``extra_ncpumoe`` layers of escalation on top."""
+    args = ngl_args(ngl) + ot_args(ot) + coarse_args(extra_ncpumoe)
+    ot_spec = " ".join(ot_args(ot)) or None
+    return Offload(n_cpu_moe=extra_ncpumoe, args=args, ngl=ngl, ot_spec=ot_spec)
+
+
+def _extra_ladder(seed: int, step: int, max_extra: int) -> list[int]:
+    """Escalation ladder for extra ``--n-cpu-moe``: ``seed`` up to ``max_extra`` in ``step``s."""
+    seed = max(0, min(seed, max_extra))
+    ladder = list(range(seed, max_extra + 1, max(1, step)))
+    if not ladder or ladder[-1] != max_extra:
+        ladder.append(max_extra)
+    return ladder
 
 
 def sweep_model(
@@ -57,30 +71,31 @@ def sweep_model(
     jsonl_path: Path,
     resume: bool = False,
     force: bool = False,
-    fine: bool = False,
     run_config_fn: RunConfigFn = run_config,
+    fit_params_fn: FitParamsFn = fit_params,
     log: Logger = lambda _m: None,
 ) -> list[ContextOutcome]:
     """Sweep one model across all contexts; persist every probe. Returns per-context winners."""
-    # Dense models (or an unknown/absent layer count) collapse the offload axis to k = 0 only.
+    # Escalation only helps an MoE with a known layer count; otherwise it's 0 (no retry).
     dense = is_moe is False or n_layers in (None, 0)
-    max_offload = 0 if dense else int(n_layers or 0)
-    if dense and is_moe is None and n_layers in (None, 0):
-        log(
-            f"  {model_spec}: layer count unknown — probing offload 0 only (pass --layers for MoE)."
-        )
+    max_extra = 0 if dense else int(n_layers or 0)
+    if is_moe is None and n_layers in (None, 0):
+        log(f"  {model_spec}: layer count unknown — no offload escalation (pass --layers for MoE).")
     elif dense:
-        log(f"  {model_spec}: dense model — offload axis collapsed, probing --n-cpu-moe 0 only.")
+        log(f"  {model_spec}: dense/no-escalation — fit-params layout only, no --n-cpu-moe retry.")
 
-    probed: dict[int, bool] = {}  # k -> success, for the monotonicity check
-
-    def probe_at(context: int, k: int) -> ConfigResult:
-        offload = coarse_offload(k)
-        result = _probe_or_cached(
+    outcomes: list[ContextOutcome] = []
+    seed_extra = 0
+    for context in sorted(settings.contexts):
+        ngl, ot = _resolve_layout(settings, model_spec, context, fit_params_fn, log)
+        outcome = _run_context(
             settings,
             model_spec,
             context,
-            offload,
+            ngl,
+            ot,
+            seed_extra,
+            max_extra,
             env,
             store,
             jsonl_path,
@@ -89,92 +104,44 @@ def sweep_model(
             run_config_fn=run_config_fn,
             log=log,
         )
-        probed[k] = result.success
-        return result
-
-    outcomes: list[ContextOutcome] = []
-    seed_low = 0
-    for context in sorted(settings.contexts):
-        probed.clear()
-        log(f"  context {context}: searching minimum --n-cpu-moe in [{seed_low}, {max_offload}]")
-        k_min, result = _search_min_offload(context, seed_low, max_offload, probe_at, log)
-        _check_monotonicity(probed, context, log)
-
-        outcome = ContextOutcome(context=context, n_cpu_moe=k_min, result=result)
-        if k_min is None:
-            log(f"  context {context}: no configuration fit (even --n-cpu-moe {max_offload}).")
-            outcomes.append(outcome)
-            # Larger contexts can only need more offload; if the max failed here, they'll fail too.
-            break
-
-        log(f"  context {context}: minimum --n-cpu-moe = {k_min} ({_speed(result)}).")
-        if fine and k_min > 0 and not dense:
-            outcome.fine, outcome.fine_result = _refine_fine(
-                settings,
-                model_spec,
-                context,
-                k_min,
-                env,
-                store,
-                jsonl_path,
-                resume=resume,
-                force=force,
-                run_config_fn=run_config_fn,
-                log=log,
-            )
         outcomes.append(outcome)
-        seed_low = k_min  # boundary only moves up with context
+        if outcome.n_cpu_moe is None:
+            log(f"  context {context}: no configuration fit (even +{max_extra} --n-cpu-moe).")
+            # Larger contexts can only need more offload; if the most-offloaded here failed, stop.
+            break
+        seed_extra = outcome.n_cpu_moe  # escalation only grows with context
     return outcomes
 
 
-def _search_min_offload(
-    context: int,
-    low: int,
-    high: int,
-    probe_at: Callable[[int, int], ConfigResult],
-    log: Logger,
-) -> tuple[int | None, ConfigResult]:
-    """Smallest ``k`` in ``[low, high]`` whose probe succeeds, via binary search.
-
-    Returns ``(k_min, result_at_k_min)``, or ``(None, result_at_high)`` if even ``high`` fails.
-    """
-    # The most-offloaded config is the most likely to fit; if it doesn't, nothing does.
-    top = probe_at(context, high)
-    if not top.success:
-        return None, top
-    if high == low:
-        return high, top
-
-    best_k, best_result = high, top
-    lo, hi = low, high
-    while lo < hi:
-        mid = (lo + hi) // 2
-        log(f"    probe --n-cpu-moe {mid} (window {lo}..{hi})")
-        result = probe_at(context, mid)
-        if result.success:
-            best_k, best_result = mid, result
-            hi = mid
-        else:
-            lo = mid + 1
-    return best_k, best_result
-
-
-def _check_monotonicity(probed: dict[int, bool], context: int, log: Logger) -> None:
-    """Warn if a lower offload succeeded while a higher one failed (assumption violation, §4.1)."""
-    passing = [k for k, ok in probed.items() if ok]
-    failing = [k for k, ok in probed.items() if not ok]
-    if passing and failing and max(failing) > min(passing):
-        log(
-            f"  WARNING context {context}: monotonicity violated — --n-cpu-moe {max(failing)} "
-            f"failed but {min(passing)} succeeded. Boundary may be unreliable."
-        )
-
-
-def _refine_fine(
+def _resolve_layout(
     settings: MoeSettings,
     model_spec: str,
     context: int,
-    coarse_k: int,
+    fit_params_fn: FitParamsFn,
+    log: Logger,
+) -> tuple[int | None, list[str]]:
+    """The ``-ngl``/``-ot`` for this context from llama-fit-params, or the fallback ``-ngl``."""
+    if settings.use_fit_params:
+        fp = fit_params_fn(settings, model_spec, context)
+        if fp is not None:
+            ngl = fp.ngl if fp.ngl is not None else settings.ngl
+            log(
+                f"  context {context}: fit-params -ngl {ngl}"
+                + (f" +{len(fp.ot)} -ot" if fp.ot else "")
+            )
+            return ngl, list(fp.ot)
+        log(f"  context {context}: fit-params unavailable — fallback -ngl {settings.ngl}.")
+    return settings.ngl, []
+
+
+def _run_context(
+    settings: MoeSettings,
+    model_spec: str,
+    context: int,
+    ngl: int | None,
+    ot: list[str],
+    seed_extra: int,
+    max_extra: int,
     env: Environment,
     store: MoeStore,
     jsonl_path: Path,
@@ -183,21 +150,13 @@ def _refine_fine(
     force: bool,
     run_config_fn: RunConfigFn,
     log: Logger,
-) -> tuple[Offload | None, ConfigResult | None]:
-    """Try to shave the coarse winner: offload only some tensor groups of the boundary layer (§4.6).
-
-    Base offload is ``coarse_k - 1`` layers; the boundary layer is ``coarse_k - 1``. Walk the ladder
-    of tensor-group subsets (lightest first) and take the first that fits — a finer-grained winner
-    that strands less VRAM than the full coarse step.
-    """
-    base_k = coarse_k - 1
-    boundary_layer = coarse_k - 1
-    log(f"  context {context}: --fine refinement around --n-cpu-moe {coarse_k} (base {base_k}).")
-    prefix_len = len(coarse_args(base_k))
-    for groups in fine_ladder(boundary_layer):
-        args = fine_args(base_k, boundary_layer, groups)
-        ot_spec = " ".join(args[prefix_len:])  # the "-ot regex -ot regex" portion, reconstructable
-        offload = Offload(n_cpu_moe=base_k, args=args, fine=True, ot_spec=ot_spec)
+) -> ContextOutcome:
+    """Run the fit-params layout at this context, escalating --n-cpu-moe until it fits."""
+    last: ConfigResult | None = None
+    for extra in _extra_ladder(seed_extra, settings.fit_retry_step, max_extra):
+        if extra > 0:
+            log(f"  context {context}: retry +{extra} --n-cpu-moe (fit-params over-committed).")
+        offload = _build_offload(ngl, ot, extra)
         result = _probe_or_cached(
             settings,
             model_spec,
@@ -211,11 +170,13 @@ def _refine_fine(
             run_config_fn=run_config_fn,
             log=log,
         )
+        last = result
         if result.success:
-            log(f"  context {context}: fine winner offloads {', '.join(groups)}")
-            return offload, result
-    log(f"  context {context}: no fine configuration beat the coarse winner.")
-    return None, None
+            log(f"  context {context}: fits at -ngl {ngl} +{extra} --n-cpu-moe ({_speed(result)}).")
+            return ContextOutcome(context=context, n_cpu_moe=extra, result=result, ngl=ngl)
+    return ContextOutcome(
+        context=context, n_cpu_moe=None, result=last or ConfigResult(success=False), ngl=ngl
+    )
 
 
 def _probe_or_cached(
@@ -335,7 +296,7 @@ def _to_run(
         ubatch=settings.ubatch,
         flash_attention=settings.flash_attention,
         parallel=settings.parallel,
-        ngl=settings.ngl,
+        ngl=offload.ngl if offload.ngl is not None else settings.ngl,
         spec_type=settings.spec_type,
         idle_vram_mb=env.idle_vram_mb,
         llama_version=env.llama_version,

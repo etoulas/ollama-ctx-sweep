@@ -36,11 +36,23 @@ class MoeSettings(BaseSettings):
         description="Context sizes to sweep, largest-fitting frontier mapped across them.",
     )
 
-    # --- Offload search (inner binary search) ---
+    # --- Offload layout (llama-fit-params computes -ngl/-ot; retry escalates --n-cpu-moe) ---
+    use_fit_params: bool = Field(
+        default=True,
+        description="Ask llama-fit-params for -ngl/-ot per context (vs the -ngl fallback + retry).",
+    )
+    llama_fit_bin: str = Field(
+        default="llama-fit-params", description="Executable that computes -ngl/-ot for a context."
+    )
+    fit_retry_step: int = Field(
+        default=4,
+        ge=1,
+        description="On OOM/RAM-floor, offload this many more expert layers (--n-cpu-moe), retry.",
+    )
     layers: int | None = Field(
         default=None,
         ge=1,
-        description="Model layer count (--n-cpu-moe upper bound). Auto-detected from GGUF if unset",
+        description="Layer count (retry --n-cpu-moe ceiling). Auto-detected from GGUF if unset.",
     )
 
     # --- Benchmark request (§4.3) ---
@@ -57,8 +69,10 @@ class MoeSettings(BaseSettings):
     )
 
     # --- Fixed llama.cpp parameters (§4.5); constant within a sweep, recorded in output ---
+    # NOTE: -ngl is NOT fixed — it comes from llama-fit-params per context. This is only the
+    # fallback used when fit-params is unavailable or disabled.
     ngl: int = Field(
-        default=99, description="-ngl: layers to GPU; experts pulled back via offload."
+        default=99, description="Fallback -ngl when llama-fit-params is unavailable/disabled."
     )
     flash_attention: bool = Field(default=True, description="-fa on.")
     threads: int = Field(default=4, ge=1, description="-t: physical cores.")

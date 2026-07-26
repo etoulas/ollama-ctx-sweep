@@ -324,15 +324,20 @@ A separate CLI (`moe-sweep`, entry point `ctx_sweep.moe.__main__:main`) living i
 `src/ctx_sweep/moe/`. Spec: `SPEC-llamacpp-moe-sweep.md`. It shares nothing with the Ollama code
 above except the pydantic-settings pattern, `nvidia.query_gpu`, and the `results.db` *file*.
 
-### 13.1 Why it exists (the domain inversion)
+### 13.1 Why it exists
 
 `ctx-sweep` treats any RAM spill as failure. For a **Mixture-of-Experts** model that is wrong:
 deliberate, *targeted* offload of expert FFN tensors (`ffn_*_exps`) to system RAM is the optimal
 operating point. Measured on the reference model: all experts on CPU (`--n-cpu-moe 30`) → ~6.6 gen
-t/s; a *tuned* offload → ~47 gen t/s. So the answer is a **2-D frontier** (context × minimum
-offload), not a 1-D maximum. **The monotonicity is inverted vs `ctx-sweep`:** higher offload ⇒ *more*
-likely to fit (more experts off the GPU), so the inner search looks for the *minimum* passing
-`--n-cpu-moe`, whereas `ctx-sweep` looks for the *maximum* passing `num_ctx`.
+t/s; a *tuned* offload → ~47 gen t/s. So the answer is a **context frontier** (per context, the best
+offload layout + its throughput), not a 1-D "largest context in VRAM" maximum.
+
+**We don't compute the offload ourselves — `llama-fit-params` does.** Given `-c <ctx>` and a model,
+that external helper returns the right `-ngl` and `-ot` (e.g. `-ngl 40 -ot blk\.(3[0-9])\.ffn_.*_exps=CPU`).
+`-ngl` is therefore *not* a fixed knob; it varies per context. The sweep's job is to *verify* the
+recommendation with a real benchmark and, when it over-commits, **escalate** (offload more expert
+layers via `--n-cpu-moe`) and retry until it fits. Pass `--no-fit-params` to skip the helper and use
+a plain `-ngl` fallback + the same escalation.
 
 ### 13.2 Key domain facts (load-bearing)
 
@@ -346,29 +351,29 @@ likely to fit (more experts off the GPU), so the inner search looks for the *min
   it.
 - **Timings come from `llama-server`'s `/completion` JSON `timings` object**, parsed structurally —
   not scraped from stderr, which drifts across llama.cpp versions.
-- **Fixed params are held constant and recorded** (`-ngl 99 -fa on -t 4 --parallel 1
-  --cache-type-k/v q8_0 -ub 256`). `--parallel 1` is mandatory: >1 multiplies KV allocation and
-  silently invalidates the context axis.
-- **Offload granularity:** coarse `--n-cpu-moe K` moves whole layers' experts (~0.47 GB steps for
-  the reference model); `--fine` refines the boundary layer with `-ot` regexes on individual tensor
-  groups (`ffn_up/gate/down_exps`, ~0.15 GB steps).
-- **Dense models collapse the offload axis** (expert_count 0 ⇒ only `--n-cpu-moe 0` probed; just the
-  context sweep applies). Same for an unknown layer count with no `--layers`.
+- **`-ngl`/`-ot` are per-context (from `llama-fit-params`), not fixed.** The genuinely fixed params
+  are held constant and recorded (`-fa on -t 4 --parallel 1 --cache-type-k/v q8_0 -ub 256`).
+  `--parallel 1` is mandatory: >1 multiplies KV allocation and silently invalidates the context axis.
+- **Escalation lever:** when the fit-params layout OOMs, coarse `--n-cpu-moe K` (whole-layer expert
+  offload, ~0.47 GB steps) is added *on top* of the recommended `-ngl`/`-ot`, climbing a ladder in
+  `fit_retry_step` increments up to the layer count.
+- **Dense models / unknown layer count have no escalation** (ceiling 0 ⇒ the fit-params layout is run
+  once as-is; if it fails, the context fails). MoE detection is GGUF `expert_count > 0`.
 
 ### 13.3 High-level flow
 
 ```
 moe-sweep --model <spec> …
-  preflight()                         # llama-server on PATH? supports --n-cpu-moe? else fail fast
+  preflight()                         # llama-server + (--n-cpu-moe) + llama-fit-params present? else fail
   collect_environment()               # GPU/driver/CUDA, llama.cpp version, idle VRAM baseline
   install_signal_handlers()           # SIGINT/SIGTERM → kill any live child before exit
   for each model:
     resolve_layers()                  # GGUF block_count/expert_count, or --layers
-    sweep_model():                    # OUTER: for context in sorted(contexts)
-        _search_min_offload()         #   INNER: binary-search MIN --n-cpu-moe that succeeds,
-                                      #          seeded from the previous context's winner
+    sweep_model():                    # for context in sorted(contexts):
+        _resolve_layout()             #   llama-fit-params -c <ctx> → (-ngl, -ot)   [or fallback -ngl]
+        _run_context()                #   run+verify; on OOM/RAM-floor escalate --n-cpu-moe on a ladder
+                                      #   (seeded from the previous context's winning escalation)
         (each probe → run_config → persist to moe_runs + results.jsonl)
-        if --fine: _refine_fine()     #   shave the coarse winner with -ot on the boundary layer
   render_report() → REPORT.md
 ```
 
@@ -379,17 +384,18 @@ moe-sweep --model <spec> …
 | `config.py` | `MoeSettings` (pydantic-settings, env prefix `CTX_SWEEP_MOE_`). Comma-string validators for `contexts`/`models`. |
 | `gguf.py` | Dependency-free GGUF header parser → `GgufInfo(n_layers, n_experts, architecture)`; reads only the first ~1 MiB. Returns `None` (→ fall back to `--layers`) on any problem. |
 | `prompt.py` | `synthetic_prompt(n_tokens, seed)` — deterministic, non-repetitive; `prompt_tokens_for_context`. |
-| `offload.py` | `coarse_args(k)` and `fine_args(base, boundary_layer, groups)` / `fine_ladder`. |
+| `llama_fit.py` | `fit_params(settings, model, context)` runs `llama-fit-params -c …` and parses `-ngl N -ot <spec>` into `FitParams`. Returns `None` if the binary is absent (→ fallback). |
+| `offload.py` | `ngl_args` / `ot_args` (from fit-params) + `coarse_args(k)` (the `--n-cpu-moe` escalation). |
 | `llama_client.py` | `LlamaClient` (`/health`, `/completion`) → `Timings` / `Completion` (incl. spec-decode accept rate). |
 | `monitor.py` | `ResourceMonitor` (daemon thread: peak VRAM via `query_gpu`, RAM floor via `/proc/meminfo`, sets `aborted`); `idle_vram_baseline`. Both readers are injectable seams. |
 | `llama_server.py` | `LlamaServer` process lifecycle + `build_argv`/`model_args`, `had_cuda_oom`, `buffer_size_lines`, `wait_vram_release`, signal-safe process registry. |
-| `env_probe.py` | `collect_environment` (§6.2-B block), `preflight` (`--n-cpu-moe` support), `resolve_layers`. |
-| `probe.py` | `run_config` = run one config `repeats` times, apply the success criteria, aggregate median/min/max → `ConfigResult`. `Offload` descriptor. Factories (server/client/monitor) are the test seams. |
-| `sweep.py` | `sweep_model` = the 2-D frontier + seeding + monotonicity check + `--fine` + persistence. |
+| `env_probe.py` | `collect_environment` (§6.2-B block), `preflight` (llama-server `--n-cpu-moe` + llama-fit-params), `resolve_layers`. |
+| `probe.py` | `run_config` = run one config `repeats` times, apply the success criteria, aggregate median/min/max → `ConfigResult`. `Offload` descriptor (`ngl`, `n_cpu_moe`, `ot_spec`, `args`). Factories are test seams. |
+| `sweep.py` | `sweep_model` = per-context fit-params layout + escalation ladder + seeding + persistence. |
 | `store.py` | `MoeRun` dataclass, `MoeStore` (new `moe_runs` table, additive `_migrate`, `has_config` for resume). |
 | `jsonl.py` | `append_run` / `read_runs` (incremental JSONL). |
 | `report.py` | `render_report` → Markdown REPORT.md (4 sections, 3 command lines, Swiss numbers). |
-| `__main__.py` | Flat CLI (spec §7) + `--fine`/`--dry-run`/`--resume`/`--force`/`--report-only`; settings bridge; stderr/stdout discipline. |
+| `__main__.py` | Flat CLI (spec §7) + `--no-fit-params`/`--fit-retry-step`/`--dry-run`/`--resume`/`--force`/`--report-only`; settings bridge; stderr/stdout discipline. |
 
 ### 13.5 The `moe_runs` table
 
@@ -397,27 +403,31 @@ One row **per probed configuration** (success *or* failure), so `--resume` can s
 and the report can show the frontier. **Coexists with `runs`** (`CREATE TABLE IF NOT EXISTS
 moe_runs`); the Ollama table is never read or written by this tool.
 
-Primary key: **`(model, context, n_cpu_moe, fine, cache_type_k, cache_type_v)`** — the identity of a
-config under fixed KV settings; makes upsert/resume idempotent. Notable columns: `success` +
-`failure_reason`, `prompt_tps`/`gen_tps`/`gen_tps_min`/`gen_tps_max`, `ttft_ms`, `load_time_s`,
-`vram_peak_mb`/`vram_free_mb`, `ram_peak_mb`/`ram_min_avail_mb`, `spec_accept_rate`, `ot_spec`
-(the `-ot` string for fine rows, so the report can reconstruct the command), plus the fixed params
-and environment (`ngl`, `threads`, `ubatch`, `flash_attention`, `parallel`, `spec_type`,
-`idle_vram_mb`, `llama_version`, `gpu_name`, `driver_version`, `cuda_version`). Additive migration
-via `MoeStore._migrate` (`store._ADDED_COLUMNS`), same idiom as `ctx_sweep.store`.
+Primary key: **`(model, context, n_cpu_moe, fine, cache_type_k, cache_type_v)`** — here `n_cpu_moe`
+is the *escalation* amount (0 = the fit-params layout as-is; each retry rung is a distinct row), and
+`fine` is retained for the key but is always `0` in fit-params mode. Notable columns: `ngl` (the
+**per-context** fit-params value), `ot_spec` (the `-ot …` string, so the report reconstructs the
+command), `success` + `failure_reason`, `prompt_tps`/`gen_tps`/`gen_tps_min`/`gen_tps_max`,
+`ttft_ms`, `load_time_s`, `vram_peak_mb`/`vram_free_mb`, `ram_peak_mb`/`ram_min_avail_mb`,
+`spec_accept_rate`, plus the genuinely-fixed params + environment (`threads`, `ubatch`,
+`flash_attention`, `parallel`, `spec_type`, `idle_vram_mb`, `llama_version`, `gpu_name`,
+`driver_version`, `cuda_version`). Additive migration via `MoeStore._migrate`, same idiom as
+`ctx_sweep.store`.
 
-### 13.6 The core algorithm (`sweep_model` / `_search_min_offload`)
+### 13.6 The core algorithm (`sweep_model` / `_run_context`)
 
-Outer loop over `sorted(contexts)`. Inner `_search_min_offload(context, low, high)` binary-searches
-the **smallest** `k` in `[low, high]` whose probe succeeds: probe `high` first (most offloaded, most
-likely to fit) — if even that fails, the context yields no config (`n_cpu_moe = None`) and, since
-larger contexts can only need *more* offload, the outer loop **breaks**. Otherwise converge on the
-minimum. **Seeding:** `low` starts at the previous context's winner (the boundary only moves up with
-context), cutting probe count. `_check_monotonicity` warns if a lower `k` succeeded while a higher
-`k` failed (assumption violation). `--fine` then walks `fine_ladder` on the boundary layer
-(`coarse_k - 1`), taking the first tensor-group subset that fits. Every probe goes through
-`_probe_or_cached`, which reuses a stored row when `--resume` (unless `--force`) and otherwise calls
-`run_config`, upserts the `MoeRun`, and appends to JSONL.
+Outer loop over `sorted(contexts)`. `_resolve_layout(context)` calls `fit_params_fn` for the
+`-ngl`/`-ot` (falling back to `settings.ngl` with no `-ot` when the helper is absent or
+`--no-fit-params`). `_run_context` then walks the escalation ladder `_extra_ladder(seed, step,
+max_extra)` — extra `--n-cpu-moe` from the seed up to the layer count in `fit_retry_step` steps —
+running each rung via `_probe_or_cached` until one **succeeds** (that rung's extra offload is the
+winner) or the ladder is exhausted (`n_cpu_moe = None`; since larger contexts need at least as much
+offload, the outer loop **breaks**). Normally rung 0 fits and there's one run per context; escalation
+only kicks in when the fit-params layout OOMs. **Seeding:** the ladder starts at the previous
+context's winning escalation (it can only grow with context). `_probe_or_cached` reuses a stored row
+when `--resume` (unless `--force`) and otherwise calls `run_config`, upserts the `MoeRun`, and
+appends to JSONL. `_build_offload(ngl, ot, extra)` assembles the full flag list (`-ngl … -ot … [-ot
+…] --n-cpu-moe extra`) that `build_argv` splices in.
 
 ### 13.7 Process lifecycle & safety (`llama_server.py`)
 
@@ -427,29 +437,33 @@ kill them all before exit; **refusal to start** if another `llama-server` is alr
 (unless `allow_existing_server`); `wait_vram_release` polling VRAM back to the idle baseline ±tol
 before the next run; and `had_cuda_oom` / `buffer_size_lines` parsing the captured log to detect OOM
 and confirm the offload landed where intended (a silent fallback to a different split is a real
-failure mode). `build_argv` is a pure function (unit-tested); `model_args` picks `-m <path>` for a
-local file vs `-hf <repo:quant>` for an HF spec.
+failure mode). `build_argv` is a pure function (unit-tested) and **does not add `-ngl` itself** — it
+comes from `offload_args` (fit-params or fallback). `model_args` picks `-m <path>` for a local file
+vs `-hf <repo:quant>` for an HF spec (reused for the `llama-fit-params` call too).
 
 ### 13.8 Tests (`tests/moe/`, GPU-free)
 
 Fakes live in **`tests/moe/fakes.py`** (imported directly — a distinct name avoids the double-
 `conftest` collision under pytest's prepend import mode): `FakeServer` (scriptable healthy/OOM/report),
 `FakeClient` (fixed `Timings` or raises), `FakeMonitor` (forceable `aborted`), `make_timings`.
-Fixtures in `tests/moe/conftest.py`. Coverage: prompt determinism + offload args; GGUF parsing
-(a byte-level fixture builder); `moe_runs` coexisting with `runs` + resume + idempotent upsert;
-probe success criteria (OOM / RAM-floor / load-failure / request-error / warm-up discard); the
-frontier (min-offload search, seeding, dense collapse, no-fit break, persistence, resume,
-monotonicity); server argv/OOM/buffer/VRAM-release; report sections/commands/Swiss numbers; CLI
-dry-run/report-only/missing-model. Real GPU-box validation (spec §9: unattended sweep, Ctrl-C leaves
-no orphans, ±5% reproducibility) still needs the Linux/CUDA machine.
+Fixtures in `tests/moe/conftest.py`. Coverage: prompt determinism + offload arg builders;
+llama-fit-params parsing (`-ngl`/`-ot`, backslash fidelity, availability guard); GGUF parsing (a
+byte-level fixture builder); `moe_runs` coexisting with `runs` + resume + idempotent upsert; probe
+success criteria (OOM / RAM-floor / load-failure / request-error / warm-up discard); the frontier
+(fit-params layout, escalation ladder, dense no-escalation, no-fit break, seeding, fallback -ngl,
+persistence, resume) with an injected `fit_params_fn`/`run_config_fn`; server argv (no injected
+-ngl) / OOM / buffer / VRAM-release; report sections/commands/Swiss numbers/-ngl+-ot reconstruction;
+CLI dry-run/report-only/missing-model. Real GPU-box validation (spec §9: unattended sweep, Ctrl-C
+leaves no orphans, ±5% reproducibility) still needs the Linux/CUDA machine.
 
 ### 13.9 Gotchas for the next agent
 
-- **Don't collapse the `moe_runs` PK or reuse the `runs` table.** The two tools' results are distinct
-  and the MoE key includes `context`, `n_cpu_moe`, `fine`, and both KV types.
-- **Keep the inner search's inverted monotonicity straight:** minimum passing offload, not maximum.
-- **`/proc/meminfo` and a CUDA `llama.cpp` are Linux/GPU-box only** — everything is faked in tests;
-  real validation is on the box, like `ctx-sweep`.
+- **`-ngl` is per-context (from `llama-fit-params`), not fixed.** It lives in each `moe_runs` row and
+  the report reconstructs command lines from it. `build_argv` must not inject its own `-ngl`.
+- **`n_cpu_moe` in the PK is the *escalation* amount**, not a searched axis — 0 is the normal case.
+  Don't collapse the `moe_runs` PK or reuse the `runs` table; the two tools' results are distinct.
+- **`/proc/meminfo`, a CUDA `llama.cpp`, and `llama-fit-params` are GPU-box only** — everything is
+  faked in tests (`fit_params_fn` is an injectable seam); real validation is on the box.
 - **Fixed params are recorded per row for a reason** — the report reconstructs command lines from
   them. Don't drop columns the report reads.
 - **`--parallel 1` is mandatory**; treat any change as invalidating the context axis.
